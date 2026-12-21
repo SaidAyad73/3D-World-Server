@@ -1,0 +1,13 @@
+.env*
+!.env.example
+node_modules/
+dist/
+.venv/
+__pycache__/
+.pytest_cache/
+*.glb
+*.zip
+*.mp4
+*.safetensors
+*.pt
+.ipynb_checkpoints/
