@@ -1,0 +1,23 @@
+name: Verify client contract
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: SaidAyad73/3D-World-Client
+          ref: 6ac812e0a23780b07bd4962124b22d034d578341
+          path: client
+          sparse-checkout: openapi.yaml
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest
+        env:
+          CLIENT_CONTRACT: client/openapi.yaml
