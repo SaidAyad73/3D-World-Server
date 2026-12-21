@@ -1,5 +1,6 @@
-from dotenv import load_dotenv
 import uvicorn
+from dotenv import load_dotenv
+
 from api import create_app
 from models import Models, required
 from physics import Physics
@@ -18,6 +19,8 @@ def build():
         "MODEL_DEVICE",
     ):
         required(name)
+    if int(required("MAX_FRAMES")) < 1:
+        raise ValueError("MAX_FRAMES must be positive")
     pipeline = Pipeline(
         required("DATA_DIR"),
         Models(),

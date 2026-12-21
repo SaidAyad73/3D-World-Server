@@ -1,13 +1,15 @@
 """One serial worker owns inference. Artifacts stay local to the session."""
 
-from io import BytesIO
-from uuid import uuid4
-from pathlib import Path
 import json
 import re
+from io import BytesIO
+from pathlib import Path
+from uuid import uuid4
+
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
+
 from assembly import assemble, associate
 from contracts import Provider
 
@@ -38,7 +40,12 @@ class Job:
         self.id = uuid4().hex
         self.dir = root / self.id
         self.dir.mkdir(parents=True)
-        self.info = dict(id=self.id, status="queued", stage="upload", revision=revision)
+        self.info = {
+            "id": self.id,
+            "status": "queued",
+            "stage": "upload",
+            "revision": revision,
+        }
         self.frames = []
         self.assets = set()
         self.masks = {}
@@ -60,7 +67,7 @@ class Job:
             raise ValueError("Mask is empty")
         ref = self.save(uuid4().hex + ".png", data.astype("uint8") * 255)
         self.masks[ref] = frame
-        return dict(id=uuid4().hex, frame=frame, mask=ref, label="unknown")
+        return {"id": uuid4().hex, "frame": frame, "mask": ref, "label": "unknown"}
 
     def ready(self, result):
         self.info.update(result=result, status="ready")
@@ -105,23 +112,35 @@ class Pipeline:
         )
         j.frames = [j.save(f"frame{i}.png", im) for i, im in enumerate(images)]
         j.info["stage"] = "geometry"
-        views = self.models.geometry(images)
+        geometry = self.models.geometry(images)
+        views = [view[:3] for view in geometry]
         records = []
         for i, (world, cam, pose) in enumerate(views):
             if cam.shape != images[i].shape or world.shape != cam.shape:
                 raise ValueError("Geometry grid mismatch")
             records.append(
-                dict(
-                    frame=j.frames[i],
-                    camera=j.save(f"camera{i}.npy", cam),
-                    world=j.save(f"world{i}.npy", world),
-                    pose=pose.tolist(),
-                )
+                {
+                    "frame": j.frames[i],
+                    "camera": j.save(f"camera{i}.npy", cam),
+                    "world": j.save(f"world{i}.npy", world),
+                    "pose": pose.tolist(),
+                    "intrinsics": geometry[i][3].tolist(),
+                    "units": "relative",
+                    "valid": j.save(
+                        f"valid{i}.png",
+                        (
+                            np.isfinite(cam).all(-1)
+                            & np.isfinite(world).all(-1)
+                            & (cam[..., 2] > 0)
+                        ).astype("uint8")
+                        * 255,
+                    ),
+                }
             )
         if len(views) != len(images):
             raise ValueError("Missing geometry views")
         if not full:
-            j.ready(dict(views=records))
+            j.ready({"views": records})
             return
         j.views = records
         j.info["stage"] = "segmentation"
@@ -132,7 +151,7 @@ class Pipeline:
             candidates.append(j.mask(j.frames[i], masks[i][k]))
         j.info.update(
             candidates=candidates,
-            result=dict(frames=j.frames),
+            result={"frames": j.frames},
             status="awaiting_selection",
         )
 
@@ -155,7 +174,7 @@ class Pipeline:
         j.info["stage"] = "assembly-and-physics"
         j.scene = assemble(views, instances, j.save, self.physics)
         json.dumps(j.scene, allow_nan=False)
-        j.ready(dict(manifest=f"/scenes/{j.id}/manifest"))
+        j.ready({"manifest": f"/scenes/{j.id}/manifest"})
 
     def segment(self, j, frame, points, box, prior):
         image = self.image(frame)
@@ -173,7 +192,7 @@ class Pipeline:
             image, points, box, self.read_mask(prior, frame) if prior else None
         )
         j.info["candidates"] = [j.mask(frame, m) for m in masks]
-        j.ready(dict(frame=frame))
+        j.ready({"frame": frame})
 
     def object(self, j, frame, mask, points):
         image = self.image(frame)
@@ -186,9 +205,9 @@ class Pipeline:
             raise ValueError("Object inputs must use the same pixel grid")
         mesh = self.models.object(image, mask, data)
         j.ready(
-            dict(
-                asset=j.save("object.glb", mesh),
-                space="opencv-camera",
-                transform=np.eye(4).tolist(),
-            )
+            {
+                "asset": j.save("object.glb", mesh),
+                "space": "opencv-camera",
+                "transform": np.eye(4).tolist(),
+            }
         )

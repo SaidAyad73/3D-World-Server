@@ -1,16 +1,18 @@
 import io
-import time
-import os
 import json
+import os
+import time
+
 import cv2
+import jsonschema
 import numpy as np
 import pytest
 import trimesh
-from PIL import Image
 from fastapi.testclient import TestClient
-import jsonschema
-from pipeline import Pipeline
+from PIL import Image
+
 from api import create_app
+from pipeline import Pipeline
 
 
 class Fixture:
@@ -19,7 +21,7 @@ class Fixture:
         for image in images:
             y, x = np.indices(image.shape[:2], dtype=np.float32)
             xyz = np.stack([(x - 32) / 16, (y - 32) / 16, 3 + x / 256], axis=-1)
-            results.append((xyz, xyz, np.eye(4)))
+            results.append((xyz, xyz, np.eye(4), np.eye(3)))
         return results
 
     def segment(self, image, points, box, prior):
@@ -34,7 +36,12 @@ class Fixture:
 
 
 def physics(label, size, **kwargs):
-    return dict(body_type="dynamic", mass_kg=1.0, friction=0.45, restitution=0.3)
+    return {
+        "body_type": "dynamic",
+        "mass_kg": 1.0,
+        "friction": 0.45,
+        "restitution": 0.3,
+    }
 
 
 def wait(client, response):
@@ -52,7 +59,8 @@ def wait(client, response):
 def test_scene(tmp_path, kind):
     core = Pipeline(tmp_path, Fixture(), physics, "fixture", 2)
     app = create_app(core, "test", "http://test", 1000000)
-    spec = json.load(open(os.environ["CLIENT_CONTRACT"], encoding="utf8"))
+    with open(os.environ["CLIENT_CONTRACT"], encoding="utf8") as stream:
+        spec = json.load(stream)
     paths = {(route.path, m.lower()) for route in app.routes for m in route.methods}
     for path, methods in spec["paths"].items():
         for method in methods:
@@ -86,9 +94,11 @@ def test_scene(tmp_path, kind):
         candidate = job["candidates"][0]
         refined = post(
             "/segmentations",
-            data=dict(
-                frame=candidate["frame"], prior=candidate["mask"], points="[[30,30,1]]"
-            ),
+            data={
+                "frame": candidate["frame"],
+                "prior": candidate["mask"],
+                "points": "[[30,30,1]]",
+            },
         )["candidates"][0]
         root = "/scenes/" + job["id"]
         ready = wait(c, c.put(root + "/selection", json={"objects": [refined]}))
@@ -103,14 +113,16 @@ def test_scene(tmp_path, kind):
         mask = post("/segmentations", data={"frame": view["frame"]})["candidates"][0]
         assert post(
             "/objects",
-            data=dict(
-                frame=view["frame"], mask_ref=mask["mask"], points_ref=view["camera"]
-            ),
+            data={
+                "frame": view["frame"],
+                "mask_ref": mask["mask"],
+                "points_ref": view["camera"],
+            },
         )["result"]["asset"]
         assert (
             post(
                 "/physics-estimates",
-                json=dict(label="ball", size=[1, 1, 1], units="relative"),
+                json={"label": "ball", "size": [1, 1, 1], "units": "relative"},
             )["result"]["mass_kg"]
             == 1
         )

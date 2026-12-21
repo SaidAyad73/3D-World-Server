@@ -3,12 +3,14 @@ import logging
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Request, UploadFile, Form
+
+from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.exceptions import HTTPException as HTTPError
-from contracts import Selection, Estimate
+
+from contracts import Estimate, Selection
 from pipeline import Pipeline, rgb
 
 
@@ -26,7 +28,7 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
 
     def error(status, message):
         return JSONResponse(
-            dict(stage="request", code=str(status), message=str(message)),
+            {"stage": "request", "code": str(status), "message": str(message)},
             status_code=status,
         )
 
@@ -36,7 +38,10 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
             request.headers.get("authorization", ""), "Bearer " + token
         ):
             return error(401, "Session token rejected")
-        if int(request.headers.get("content-length", "0")) > limit:
+        length = request.headers.get("content-length")
+        if request.method in ("POST", "PUT") and (not length or not length.isdecimal()):
+            return error(411, "Supply Content-Length")
+        if length and int(length) > limit:
             return error(413, "Upload too large")
         return await call_next(request)
 
@@ -67,7 +72,9 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
             try:
                 action(job, *args)
             except Exception as exc:
-                logging.exception("Failed job %s at %s", job.id, job.info["stage"])
+                logging.getLogger(__name__).exception(
+                    "Failed job %s at %s", job.id, job.info["stage"]
+                )
                 message = (
                     str(exc)
                     if isinstance(exc, ValueError)
@@ -75,11 +82,11 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
                 )
                 job.info.update(
                     status="failed",
-                    error=dict(
-                        stage=job.info["stage"],
-                        code=type(exc).__name__,
-                        message=message,
-                    ),
+                    error={
+                        "stage": job.info["stage"],
+                        "code": type(exc).__name__,
+                        "message": message,
+                    },
                 )
 
         pool.submit(run)

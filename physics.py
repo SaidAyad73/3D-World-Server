@@ -1,8 +1,9 @@
 import json
 import os
 from typing import Literal
+
 import httpx
-from pydantic import BaseModel, Field, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class Properties(BaseModel):
@@ -32,18 +33,23 @@ class Physics:
             "Furniture is fixed. Handheld objects are dynamic. Respond only with a JSON object matching "
             + json.dumps(Properties.model_json_schema())
         )
-        payload = dict(
-            model=self.model,
-            messages=[
-                dict(role="system", content=prompt),
-                dict(
-                    role="user",
-                    content=json.dumps(
-                        dict(label=label, size=size, units=units, material=material)
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": prompt},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "label": label,
+                            "size": size,
+                            "units": units,
+                            "material": material,
+                        }
                     ),
-                ),
+                },
             ],
-        )
+        }
         response = httpx.post(
             self.base + "/chat/completions",
             headers={"Authorization": "Bearer " + self.key},

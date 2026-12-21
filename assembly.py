@@ -1,11 +1,11 @@
 """Fit a playable scene in the point maps' native, relative units."""
 
-from io import BytesIO
 import re
+from io import BytesIO
 
 import numpy as np
-from scipy.spatial import cKDTree
 import trimesh
+from scipy.spatial import cKDTree
 
 
 def _points(view, mask=None):
@@ -139,15 +139,15 @@ def _place(view, mask, glb, basis, key):
 
 
 def _body(key, label, center, size, color, physics):
-    return dict(
-        id=key,
-        label=label,
-        position=center.tolist(),
-        size=size.tolist(),
-        rotation=[0, 0, 0, 1],
-        color=color,
-        physics=physics,
-    )
+    return {
+        "id": key,
+        "label": label,
+        "position": center.tolist(),
+        "size": size.tolist(),
+        "rotation": [0, 0, 0, 1],
+        "color": color,
+        "physics": physics,
+    }
 
 
 def _shell(low, high, height):
@@ -155,7 +155,7 @@ def _shell(low, high, height):
     thickness = height * 0.025
     middle = (low + high) / 2
     size = high - low
-    fixed = dict(body_type="fixed", mass_kg=0, friction=0.7, restitution=0)
+    fixed = {"body_type": "fixed", "mass_kg": 0, "friction": 0.7, "restitution": 0}
     floor = np.array([middle[0], -thickness / 2, middle[1]])
     floor_size = np.array([size[0], thickness, size[1]])
     yield _body("shell-floor", "Floor", floor, floor_size, "#b89979", fixed)
@@ -220,9 +220,9 @@ def assemble(views, instances, write, physics) -> dict:
         raise ValueError("No unobstructed avatar spawn location")
     distance = np.linalg.norm(candidates - cameras[0, [0, 2]], axis=1)
     spawn = np.insert(candidates[distance.argmin()], 1, 0)
-    return dict(
-        version=1,
-        units="relative",
-        spawn=spawn.tolist(),
-        objects=[*_shell(low, high, height), *objects],
-    )
+    return {
+        "version": 1,
+        "units": "relative",
+        "spawn": spawn.tolist(),
+        "objects": [*_shell(low, high, height), *objects],
+    }

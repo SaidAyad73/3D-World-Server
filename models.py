@@ -74,7 +74,15 @@ def _unproject(image, crop, depth, intrinsic, extrinsic):
     pose[:3] = extrinsic
     pose = np.linalg.inv(pose)
     world = camera @ pose[:3, :3].T + pose[:3, 3]
-    return world, camera, pose
+    # Convert the padded-grid calibration back to original pixel centers.
+    pixel_transform = np.array(
+        [
+            [cw / w, 0, left + 0.5 * cw / w - 0.5],
+            [0, ch / h, top + 0.5 * ch / h - 0.5],
+            [0, 0, 1],
+        ]
+    )
+    return world, camera, pose, np.linalg.solve(pixel_transform, intrinsic)
 
 
 class Models:
