@@ -3,134 +3,218 @@ import logging
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request, UploadFile, Form
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse,FileResponse
+from fastapi.responses import JSONResponse, FileResponse
 from starlette.exceptions import HTTPException as HTTPError
 from contracts import Selection, Estimate
 from pipeline import Pipeline, rgb
 
-def create_app(core:Pipeline,token:str,origin:str,limit:int):
-    if not token or not origin or limit<=0: raise ValueError("Set session token, client origin and upload limit")
-    pool=ThreadPoolExecutor(max_workers=1)
+
+def create_app(core: Pipeline, token: str, origin: str, limit: int):
+    if not token or not origin or limit <= 0:
+        raise ValueError("Set session token, client origin and upload limit")
+    pool = ThreadPoolExecutor(max_workers=1)
+
     @asynccontextmanager
     async def lifespan(app):
         yield
         pool.shutdown()
-    app=FastAPI(lifespan=lifespan)
 
-    def error(status,message):
-        return JSONResponse(dict(stage="request",code=str(status),message=str(message)),status_code=status)
+    app = FastAPI(lifespan=lifespan)
+
+    def error(status, message):
+        return JSONResponse(
+            dict(stage="request", code=str(status), message=str(message)),
+            status_code=status,
+        )
 
     @app.middleware("http")
-    async def auth(request:Request,call_next):
-        if not secrets.compare_digest(request.headers.get("authorization",""),"Bearer "+token):
-            return error(401,"Session token rejected")
-        if int(request.headers.get("content-length","0"))>limit:
-            return error(413,"Upload too large")
+    async def auth(request: Request, call_next):
+        if not secrets.compare_digest(
+            request.headers.get("authorization", ""), "Bearer " + token
+        ):
+            return error(401, "Session token rejected")
+        if int(request.headers.get("content-length", "0")) > limit:
+            return error(413, "Upload too large")
         return await call_next(request)
 
-    app.add_middleware(CORSMiddleware,allow_origins=[origin],allow_headers=["Authorization","Content-Type"],allow_methods=["GET","POST","PUT"])
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[origin],
+        allow_headers=["Authorization", "Content-Type"],
+        allow_methods=["GET", "POST", "PUT"],
+    )
 
     @app.exception_handler(HTTPError)
-    async def http_error(request,exc): return error(exc.status_code,exc.detail)
-    @app.exception_handler(RequestValidationError)
-    async def validation(request,exc): return error(422,str(exc))
-    @app.exception_handler(ValueError)
-    async def invalid(request,exc): return error(422,str(exc))
+    async def http_error(request, exc):
+        return error(exc.status_code, exc.detail)
 
-    def submit(job,stage,action,*args):
-        job.info.update(stage=stage,status="queued")
+    @app.exception_handler(RequestValidationError)
+    async def validation(request, exc):
+        return error(422, str(exc))
+
+    @app.exception_handler(ValueError)
+    async def invalid(request, exc):
+        return error(422, str(exc))
+
+    def submit(job, stage, action, *args):
+        job.info.update(stage=stage, status="queued")
+
         def run():
-            job.info["status"]="building"
-            try: action(job,*args)
+            job.info["status"] = "building"
+            try:
+                action(job, *args)
             except Exception as exc:
-                logging.exception("Failed job %s at %s",job.id,job.info["stage"])
-                message=str(exc) if isinstance(exc,ValueError) else "Stage failed. Check server logs for job "+job.id
-                job.info.update(status="failed",error=dict(stage=job.info["stage"],code=type(exc).__name__,message=message))
+                logging.exception("Failed job %s at %s", job.id, job.info["stage"])
+                message = (
+                    str(exc)
+                    if isinstance(exc, ValueError)
+                    else "Stage failed. Check server logs for job " + job.id
+                )
+                job.info.update(
+                    status="failed",
+                    error=dict(
+                        stage=job.info["stage"],
+                        code=type(exc).__name__,
+                        message=message,
+                    ),
+                )
+
         pool.submit(run)
         return job.info.copy()
 
     def lookup(key):
-        if key not in core.jobs: raise HTTPException(404,"Unknown or expired job")
+        if key not in core.jobs:
+            raise HTTPException(404, "Unknown or expired job")
         return core.jobs[key]
 
     @app.get("/health")
-    def health(): return {"version":"1.0.0"}
+    def health():
+        return {"version": "1.0.0"}
 
     @app.get("/jobs/{id}")
     @app.get("/scenes/{id}")
-    def status(id:str): return lookup(id).info.copy()
+    def status(id: str):
+        return lookup(id).info.copy()
 
     @app.get("/jobs/{id}/artifacts/{name}")
     @app.get("/scenes/{id}/assets/{name}")
-    def artifact(id:str,name:str):
-        job=lookup(id)
-        if name not in job.assets: raise HTTPException(404,"Unknown artifact")
-        return FileResponse(core.artifact(id+"/"+name),media_type="application/octet-stream")
+    def artifact(id: str, name: str):
+        job = lookup(id)
+        if name not in job.assets:
+            raise HTTPException(404, "Unknown artifact")
+        return FileResponse(
+            core.artifact(id + "/" + name), media_type="application/octet-stream"
+        )
 
     @app.get("/scenes/{id}/manifest")
-    def scene(id:str):
-        j=lookup(id)
-        if j.info["status"]!="ready" or j.scene is None: raise HTTPException(409,"Scene unavailable")
+    def scene(id: str):
+        j = lookup(id)
+        if j.info["status"] != "ready" or j.scene is None:
+            raise HTTPException(409, "Scene unavailable")
         return j.scene
 
-    async def prepare(images,video,full):
-        if bool(images)==bool(video): raise ValueError("Choose images or one video")
-        if images and len(images)>core.max_frames: raise ValueError("Too many images for this server")
-        j=core.new()
-        path=None
+    async def prepare(images, video, full):
+        if bool(images) == bool(video):
+            raise ValueError("Choose images or one video")
+        if images and len(images) > core.max_frames:
+            raise ValueError("Too many images for this server")
+        j = core.new()
+        path = None
         if video:
-            path=j.dir/"source.video"
+            path = j.dir / "source.video"
             with path.open("wb") as out:
-                while chunk:=await video.read(1024*1024): out.write(chunk)
-        return submit(j,"decode",core.prepare,[await f.read() for f in images or []],path,full)
+                while chunk := await video.read(1024 * 1024):
+                    out.write(chunk)
+        return submit(
+            j,
+            "decode",
+            core.prepare,
+            [await f.read() for f in images or []],
+            path,
+            full,
+        )
 
-    @app.post("/scenes",status_code=202)
-    async def build(images:list[UploadFile]|None=None,video:UploadFile|None=None):
-        return await prepare(images,video,True)
+    @app.post("/scenes", status_code=202)
+    async def build(
+        images: list[UploadFile] | None = None, video: UploadFile | None = None
+    ):
+        return await prepare(images, video, True)
 
-    @app.post("/geometry",status_code=202)
-    async def geometry(images:list[UploadFile]): return await prepare(images,None,False)
+    @app.post("/geometry", status_code=202)
+    async def geometry(images: list[UploadFile]):
+        return await prepare(images, None, False)
 
-    @app.put("/scenes/{id}/selection",status_code=202)
-    async def confirm(id:str,selection:Selection):
-        j=lookup(id)
-        if j.info["status"]!="awaiting_selection": raise HTTPException(409,"Not awaiting selection")
-        seen=set()
+    @app.put("/scenes/{id}/selection", status_code=202)
+    async def confirm(id: str, selection: Selection):
+        j = lookup(id)
+        if j.info["status"] != "awaiting_selection":
+            raise HTTPException(409, "Not awaiting selection")
+        seen = set()
         for item in selection.objects:
-            if item.frame not in j.frames or item.id in seen: raise ValueError("Invalid selection")
+            if item.frame not in j.frames or item.id in seen:
+                raise ValueError("Invalid selection")
             seen.add(item.id)
             core.artifact(item.mask)
-            core.read_mask(item.mask,item.frame)
-        return submit(j,"objects",core.finish,selection)
+            core.read_mask(item.mask, item.frame)
+        return submit(j, "objects", core.finish, selection)
 
-    async def source(j,image,frame):
-        if bool(image)==bool(frame): raise ValueError("Provide image or frame reference")
-        if image: return j.save("frame.png",rgb(await image.read()))
+    async def source(j, image, frame):
+        if bool(image) == bool(frame):
+            raise ValueError("Provide image or frame reference")
+        if image:
+            return j.save("frame.png", rgb(await image.read()))
         core.artifact(frame)
         return frame
 
-    @app.post("/segmentations",status_code=202)
-    async def segment(image:UploadFile|None=None,frame:str=Form(""),points:str=Form("[]"),box:str=Form("null"),prior:str=Form("")):
-        j=core.new()
-        return submit(j,"segmentation",core.segment,await source(j,image,frame),json.loads(points),json.loads(box),prior)
+    @app.post("/segmentations", status_code=202)
+    async def segment(
+        image: UploadFile | None = None,
+        frame: str = Form(""),
+        points: str = Form("[]"),
+        box: str = Form("null"),
+        prior: str = Form(""),
+    ):
+        j = core.new()
+        return submit(
+            j,
+            "segmentation",
+            core.segment,
+            await source(j, image, frame),
+            json.loads(points),
+            json.loads(box),
+            prior,
+        )
 
-    @app.post("/objects",status_code=202)
-    async def reconstruct(image:UploadFile|None=None,frame:str=Form(""),mask:UploadFile|None=None,
-                          mask_ref:str=Form(""),points:UploadFile|None=None,points_ref:str=Form("")):
-        if bool(mask)==bool(mask_ref) or bool(points)==bool(points_ref): raise ValueError("Supply mask and camera XYZ uploads or references")
-        j=core.new()
-        ref=await source(j,image,frame)
-        if mask_ref: core.artifact(mask_ref)
-        binary=rgb(await mask.read())[:,:,0]>0 if mask else core.read_mask(mask_ref,ref)
-        data=await points.read() if points else core.artifact(points_ref).read_bytes()
-        return submit(j,"objects",core.object,ref,binary,data)
+    @app.post("/objects", status_code=202)
+    async def reconstruct(
+        image: UploadFile | None = None,
+        frame: str = Form(""),
+        mask: UploadFile | None = None,
+        mask_ref: str = Form(""),
+        points: UploadFile | None = None,
+        points_ref: str = Form(""),
+    ):
+        if bool(mask) == bool(mask_ref) or bool(points) == bool(points_ref):
+            raise ValueError("Supply mask and camera XYZ uploads or references")
+        j = core.new()
+        ref = await source(j, image, frame)
+        if mask_ref:
+            core.artifact(mask_ref)
+        binary = (
+            rgb(await mask.read())[:, :, 0] > 0
+            if mask
+            else core.read_mask(mask_ref, ref)
+        )
+        data = await points.read() if points else core.artifact(points_ref).read_bytes()
+        return submit(j, "objects", core.object, ref, binary, data)
 
-    @app.post("/physics-estimates",status_code=202)
-    def estimate(data:Estimate):
-        return submit(core.new(),"physics",lambda j:j.ready(core.physics(**data.model_dump())))
+    @app.post("/physics-estimates", status_code=202)
+    def estimate(data: Estimate):
+        return submit(
+            core.new(), "physics", lambda j: j.ready(core.physics(**data.model_dump()))
+        )
 
     return app

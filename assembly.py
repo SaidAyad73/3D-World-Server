@@ -10,7 +10,9 @@ import trimesh
 
 def _points(view, mask=None):
     world, camera, _ = view
-    valid = np.isfinite(world).all(-1) & np.isfinite(camera).all(-1) & (camera[..., 2] > 0)
+    valid = (
+        np.isfinite(world).all(-1) & np.isfinite(camera).all(-1) & (camera[..., 2] > 0)
+    )
     if mask is not None:
         if mask.shape != valid.shape:
             raise ValueError("Mask and point map must have matching dimensions")
@@ -20,7 +22,7 @@ def _points(view, mask=None):
 
 def _sample(points, count):
     # Keep deterministic samples independent of scene scale.
-    return points[::max(1, (len(points) + count - 1) // count)]
+    return points[:: max(1, (len(points) + count - 1) // count)]
 
 
 def _span(points):
@@ -83,7 +85,9 @@ def _basis(views):
         valid = np.isfinite(xyz).all(-1) & (camera[..., 2] > 0)
         corners = valid[:-1, :-1] & valid[:-1, 1:] & valid[1:, :-1]
         origin = xyz[:-1, :-1][corners]
-        normals = np.cross(xyz[:-1, 1:][corners] - origin, xyz[1:, :-1][corners] - origin)
+        normals = np.cross(
+            xyz[:-1, 1:][corners] - origin, xyz[1:, :-1][corners] - origin
+        )
         normals = _sample(normals, 8192)
         length = np.linalg.norm(normals, axis=1)
         normals = normals[length > 0] / length[length > 0, None]
@@ -95,7 +99,9 @@ def _basis(views):
         up /= np.linalg.norm(up)
     right = np.cross(views[0][2][:3, 2], up)
     if np.linalg.norm(right) < 1e-6:
-        raise ValueError("First view looks straight up or down; use a forward-facing view")
+        raise ValueError(
+            "First view looks straight up or down; use a forward-facing view"
+        )
     right /= np.linalg.norm(right)
     return np.stack((right, up, np.cross(right, up)))
 
@@ -125,14 +131,23 @@ def _place(view, mask, glb, basis, key):
         size = mesh.extents
         center = mesh.bounds.mean(0)
     if np.mean((np.abs(points - center) <= size / 2 + size.max() * 0.12).all(1)) < 0.6:
-        raise ValueError(f"{key}: object does not fit observed points; check mask and pose")
+        raise ValueError(
+            f"{key}: object does not fit observed points; check mask and pose"
+        )
     mesh.apply_translation(-center)
     return mesh, center, size
 
 
 def _body(key, label, center, size, color, physics):
-    return dict(id=key, label=label, position=center.tolist(), size=size.tolist(),
-                rotation=[0, 0, 0, 1], color=color, physics=physics)
+    return dict(
+        id=key,
+        label=label,
+        position=center.tolist(),
+        size=size.tolist(),
+        rotation=[0, 0, 0, 1],
+        color=color,
+        physics=physics,
+    )
 
 
 def _shell(low, high, height):
@@ -150,8 +165,14 @@ def _shell(low, high, height):
         edge[axis] += (-1 if i < 2 else 1) * (size[axis] + thickness) / 2
         wall = size.copy()
         wall[axis] = thickness
-        yield _body(f"shell-wall-{i}", "Wall", np.insert(edge, 1, height / 2),
-                    np.insert(wall, 1, height), "#dddcd4", fixed)
+        yield _body(
+            f"shell-wall-{i}",
+            "Wall",
+            np.insert(edge, 1, height / 2),
+            np.insert(wall, 1, height),
+            "#dddcd4",
+            fixed,
+        )
 
 
 def assemble(views, instances, write, physics) -> dict:
@@ -199,5 +220,9 @@ def assemble(views, instances, write, physics) -> dict:
         raise ValueError("No unobstructed avatar spawn location")
     distance = np.linalg.norm(candidates - cameras[0, [0, 2]], axis=1)
     spawn = np.insert(candidates[distance.argmin()], 1, 0)
-    return dict(version=1, units="relative", spawn=spawn.tolist(),
-                objects=[*_shell(low, high, height), *objects])
+    return dict(
+        version=1,
+        units="relative",
+        spawn=spawn.tolist(),
+        objects=[*_shell(low, high, height), *objects],
+    )

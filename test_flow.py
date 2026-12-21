@@ -1,0 +1,119 @@
+import io
+import time
+import os
+import json
+import cv2
+import numpy as np
+import pytest
+import trimesh
+from PIL import Image
+from fastapi.testclient import TestClient
+import jsonschema
+from pipeline import Pipeline
+from api import create_app
+
+
+class Fixture:
+    def geometry(self, images):
+        results = []
+        for image in images:
+            y, x = np.indices(image.shape[:2], dtype=np.float32)
+            xyz = np.stack([(x - 32) / 16, (y - 32) / 16, 3 + x / 256], axis=-1)
+            results.append((xyz, xyz, np.eye(4)))
+        return results
+
+    def segment(self, image, points, box, prior):
+        mask = np.zeros(image.shape[:2], bool)
+        mask[20:42, 22:44] = True
+        if points:
+            mask[20:22] = False
+        return [mask]
+
+    def object(self, image, mask, camera_xyz):
+        return trimesh.creation.box().export(file_type="glb")
+
+
+def physics(label, size, **kwargs):
+    return dict(body_type="dynamic", mass_kg=1.0, friction=0.45, restitution=0.3)
+
+
+def wait(client, response):
+    assert response.status_code == 202, response.text
+    for _ in range(500):
+        data = client.get("/jobs/" + response.json()["id"]).json()
+        if data["status"] not in ("queued", "building"):
+            assert data["status"] != "failed", data
+            return data
+        time.sleep(0.01)
+    pytest.fail("job timed out")
+
+
+@pytest.mark.parametrize("kind", ["photo", "pair", "clip"])
+def test_scene(tmp_path, kind):
+    core = Pipeline(tmp_path, Fixture(), physics, "fixture", 2)
+    app = create_app(core, "test", "http://test", 1000000)
+    spec = json.load(open(os.environ["CLIENT_CONTRACT"], encoding="utf8"))
+    paths = {(route.path, m.lower()) for route in app.routes for m in route.methods}
+    for path, methods in spec["paths"].items():
+        for method in methods:
+            assert (path, method) in paths
+    with TestClient(app) as c:
+        assert c.get("/health").status_code == 401
+        c.headers["Authorization"] = "Bearer test"
+
+        def post(path, **kwargs):
+            return wait(c, c.post(path, **kwargs))
+
+        assert c.get("/health").json()["version"] == spec["info"]["version"]
+        assert c.post("/scenes").status_code == 422
+        frame = np.zeros((64, 64, 3), np.uint8)
+        data = io.BytesIO()
+        Image.fromarray(frame).save(data, format="PNG")
+        photo = ("sample.png", data.getvalue(), "image/png")
+        files = [("images", photo)] * (2 if kind == "pair" else 1)
+        if kind == "clip":
+            path = tmp_path / "clip.avi"
+            out = cv2.VideoWriter(
+                str(path), cv2.VideoWriter_fourcc(*"MJPG"), 5, (64, 64)
+            )
+            for _ in range(3):
+                out.write(frame)
+            out.release()
+            files = [("video", ("clip.avi", path.read_bytes(), "video/avi"))]
+        job = post("/scenes", files=files)
+        assert job["status"] == "awaiting_selection"
+        assert len(job["candidates"]) == 1
+        candidate = job["candidates"][0]
+        refined = post(
+            "/segmentations",
+            data=dict(
+                frame=candidate["frame"], prior=candidate["mask"], points="[[30,30,1]]"
+            ),
+        )["candidates"][0]
+        root = "/scenes/" + job["id"]
+        ready = wait(c, c.put(root + "/selection", json={"objects": [refined]}))
+        assert ready["status"] == "ready"
+        manifest = c.get(root + "/manifest").json()
+        jsonschema.validate(manifest, spec["components"]["schemas"]["Scene"])
+        assets = [o["asset"] for o in manifest["objects"] if "asset" in o]
+        assert len(assets) == 1 and c.get(
+            root + "/assets/" + assets[0]
+        ).content.startswith(b"glTF")
+        view = post("/geometry", files=[("images", photo)])["result"]["views"][0]
+        mask = post("/segmentations", data={"frame": view["frame"]})["candidates"][0]
+        assert post(
+            "/objects",
+            data=dict(
+                frame=view["frame"], mask_ref=mask["mask"], points_ref=view["camera"]
+            ),
+        )["result"]["asset"]
+        assert (
+            post(
+                "/physics-estimates",
+                json=dict(label="ball", size=[1, 1, 1], units="relative"),
+            )["result"]["mass_kg"]
+            == 1
+        )
+        assert (
+            c.get("/jobs/" + job["id"] + "/artifacts/source.video").status_code == 404
+        )

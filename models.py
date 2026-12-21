@@ -1,4 +1,5 @@
 """GPU adapters for the serial reconstruction worker. Import heavy packages on demand."""
+
 import gc
 import os
 from pathlib import Path
@@ -32,7 +33,9 @@ def _object_pipeline(device):
     import torch
 
     if device != "cuda" or not torch.cuda.is_available():
-        raise RuntimeError("Object reconstruction requires MODEL_DEVICE=cuda and an NVIDIA GPU")
+        raise RuntimeError(
+            "Object reconstruction requires MODEL_DEVICE=cuda and an NVIDIA GPU"
+        )
     config_path = Path(required("OBJECT_MODEL_CONFIG")).resolve(strict=True)
     from hydra.utils import instantiate
     from omegaconf import OmegaConf
@@ -60,7 +63,7 @@ def _unproject(image, crop, depth, intrinsic, extrinsic):
     """Invert image padding and unproject each original pixel at predicted depth."""
     h, w = image.shape[:2]
     left, top, cw, ch = crop
-    z = Image.fromarray(depth[top:top + ch, left:left + cw])
+    z = Image.fromarray(depth[top : top + ch, left : left + cw])
     depth = np.asarray(z.resize((w, h), Image.Resampling.BILINEAR))
     y, x = np.indices((h, w), dtype=np.float32)
     u = left + (x + 0.5) * cw / w - 0.5
@@ -109,7 +112,11 @@ class Models:
         batch = batch.to(device, dtype=torch.float32) / 255
         with torch.inference_mode():
             use_cuda = device.type == "cuda"
-            dtype = torch.bfloat16 if use_cuda and torch.cuda.is_bf16_supported() else torch.float16
+            dtype = (
+                torch.bfloat16
+                if use_cuda and torch.cuda.is_bf16_supported()
+                else torch.float16
+            )
             with torch.autocast("cuda", enabled=use_cuda, dtype=dtype):
                 result = model(batch)
             extrinsics, intrinsics = pose_encoding_to_extri_intri(
@@ -118,7 +125,10 @@ class Models:
             depths = result["depth"][0, ..., 0].float().cpu().numpy()
             cameras = intrinsics[0].float().cpu().numpy()
             poses = extrinsics[0].float().cpu().numpy()
-        return [_unproject(*view) for view in zip(images, crops, depths, cameras, poses, strict=True)]
+        return [
+            _unproject(*view)
+            for view in zip(images, crops, depths, cameras, poses, strict=True)
+        ]
 
     def segment(self, image, points, box, prior):
         import torch
@@ -131,13 +141,17 @@ class Models:
             mask_input = None
             if prior is not None:
                 if prior.shape != image.shape[:2]:
-                    raise ValueError("Prior mask and image must have the same pixel grid")
+                    raise ValueError(
+                        "Prior mask and image must have the same pixel grid"
+                    )
                 # The decoder consumes low-resolution logits, not a full-size binary mask.
                 logits = np.where(prior, 1, -1).astype(np.float32)
                 shape = predictor.model.sam_prompt_encoder.mask_input_size
-                mask_input = np.asarray(Image.fromarray(logits).resize(
-                    tuple(reversed(shape)), Image.Resampling.BILINEAR
-                ))[None].copy()
+                mask_input = np.asarray(
+                    Image.fromarray(logits).resize(
+                        tuple(reversed(shape)), Image.Resampling.BILINEAR
+                    )
+                )[None].copy()
             predictor.set_image(image)
             try:
                 masks, scores, _ = predictor.predict(
@@ -155,8 +169,14 @@ class Models:
         """Return a textured GLB with the predicted pose baked into OpenCV camera space."""
         import torch
 
-        if camera_xyz.shape != image.shape or mask.shape != image.shape[:2] or not mask.any():
-            raise ValueError("Object reconstruction needs aligned RGB, XYZ and a nonempty mask")
+        if (
+            camera_xyz.shape != image.shape
+            or mask.shape != image.shape[:2]
+            or not mask.any()
+        ):
+            raise ValueError(
+                "Object reconstruction needs aligned RGB, XYZ and a nonempty mask"
+            )
         pipeline = self._use(_object_pipeline)
         from sam3d_objects.utils.visualization import SceneVisualizer
 
@@ -164,9 +184,12 @@ class Models:
         axes = np.array([-1, -1, 1], dtype=np.float32)
         rgba = np.dstack([image, mask.astype(bool).astype(np.uint8) * 255])
         out = pipeline.run(
-            rgba, pointmap=torch.from_numpy(camera_xyz.astype(np.float32) * axes),
-            with_mesh_postprocess=False, with_texture_baking=True,
-            with_layout_postprocess=False, use_vertex_color=False,
+            rgba,
+            pointmap=torch.from_numpy(camera_xyz.astype(np.float32) * axes),
+            with_mesh_postprocess=False,
+            with_texture_baking=True,
+            with_layout_postprocess=False,
+            use_vertex_color=False,
         )
         mesh = out["glb"]
         if mesh is None or mesh.is_empty:
@@ -176,7 +199,9 @@ class Models:
         device = out["rotation"].device
         with torch.no_grad():
             cloud = SceneVisualizer.object_pointcloud(
-                points_local=torch.as_tensor(local, device=device, dtype=torch.float32)[None],
+                points_local=torch.as_tensor(local, device=device, dtype=torch.float32)[
+                    None
+                ],
                 quat_l2c=out["rotation"].float(),
                 trans_l2c=out["translation"].float(),
                 scale_l2c=out["scale"].float(),
