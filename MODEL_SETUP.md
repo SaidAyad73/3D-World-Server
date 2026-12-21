@@ -1,0 +1,37 @@
+# Model setup
+
+The GPU worker runs one stage at a time. It releases cached model weights when changing stages. Geometry and segmentation can be installed independently with compatible PyTorch and torchvision followed by `python -m pip install --no-build-isolation -r deploy/models.txt`.
+
+For the full pipeline, follow the [SAM 3D Objects prerequisites](https://github.com/facebookresearch/sam-3d-objects/blob/f91db411c50efee93d8db7aeb323885650f6f722/doc/setup.md). Meta specifies Linux x86-64 and an NVIDIA GPU with at least 32 GB of VRAM. Budget additional memory and time for texture baking. A 16 GB T4 falls short. Request access to [SAM 3D Objects](https://huggingface.co/facebook/sam-3d-objects) separately from SAM 3 segmentation. Check the upstream code and weight licenses for your use.
+
+## Full installation
+
+Set absolute paths in the shell for `SAM3D_SOURCE` (a new checkout outside the server repository) and `OBJECT_MODEL_DIR` (private storage). Supply `HF_TOKEN` via the server secret store. Use a read token authorized for the gated model. Never put credentials into notebook source or outputs.
+
+From the server root in a GPU-enabled Linux shell with Git and Mamba, run the following. The installer follows the upstream CUDA 12.1 and Torch 2.5.1 build steps. Install the server's base dependencies in this same environment.
+
+```bash
+git clone https://github.com/facebookresearch/sam-3d-objects.git "$SAM3D_SOURCE"
+git -C "$SAM3D_SOURCE" checkout f91db411c50efee93d8db7aeb323885650f6f722
+mamba env create -f "$SAM3D_SOURCE/environments/default.yml"
+mamba activate sam3d-objects
+export OBJECT_MODEL_ID=facebook/sam-3d-objects
+bash deploy/setup_models.sh
+```
+
+## Worker environment
+
+Export these in the activated environment before starting the server. These examples select the initial providers. Use trusted checkpoints only. The object configuration can instantiate arbitrary Python classes and must never be taken from an API request.
+
+```bash
+export MODEL_DEVICE=cuda
+export GEOMETRY_MODEL=facebook/VGGT-1B
+export SEGMENTATION_MODEL=facebook/sam2-hiera-large
+export OBJECT_MODEL_CONFIG="$OBJECT_MODEL_DIR/checkpoints/pipeline.yaml"
+export LIDRA_SKIP_INIT=true
+export CUDA_HOME="$CONDA_PREFIX"
+```
+
+The [VGGT](https://github.com/facebookresearch/vggt) adapter resamples depth onto the original pixel grid and unprojects it into OpenCV camera and shared world coordinates. [SAM 2](https://github.com/facebookresearch/sam2) uses the upstream Hub ID registry. A custom segmentation checkpoint outside that registry needs a matching builder in `_segmenter`. Replace only that adapter for a new model family. The object adapter converts XYZ into PyTorch3D coordinates and returns a textured camera-space GLB with its learned pose applied. Apply the camera-to-world transform once during assembly.
+
+If the active environment changes, restart the worker. Installations, gated downloads, GPU inference and memory consumption require verification on the target host.
