@@ -1,0 +1,146 @@
+"""One serial worker owns inference. Artifacts stay local to the session."""
+from io import BytesIO
+from uuid import uuid4
+from pathlib import Path
+import json
+import re
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+from assembly import assemble, associate
+from contracts import Provider
+
+
+def rgb(data):
+    with Image.open(BytesIO(data)) as frame:
+        return np.array(ImageOps.exif_transpose(frame).convert("RGB"))
+
+
+def video_frames(path,limit):
+    stream=cv2.VideoCapture(str(path))
+    try:
+        count=int(stream.get(cv2.CAP_PROP_FRAME_COUNT))
+        if count<1: raise ValueError("Video has no readable frames")
+        for i in np.linspace(0,count-1,min(count,limit),dtype=int):
+            stream.set(cv2.CAP_PROP_POS_FRAMES,int(i))
+            ok,frame=stream.read()
+            if not ok: raise ValueError(f"Cannot decode video frame {i}")
+            yield cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
+    finally:
+        stream.release()
+
+
+class Job:
+    def __init__(self,root:Path,revision):
+        self.id=uuid4().hex
+        self.dir=root/self.id
+        self.dir.mkdir(parents=True)
+        self.info=dict(id=self.id,status="queued",stage="upload",revision=revision)
+        self.frames=[]
+        self.assets=set()
+        self.masks={}
+        self.scene=None
+
+    def save(self,name,data):
+        path=self.dir/name
+        if isinstance(data,bytes): path.write_bytes(data)
+        elif name.endswith(".png"): Image.fromarray(data).save(path)
+        else: np.save(path,data,allow_pickle=False)
+        self.assets.add(name)
+        return self.id+"/"+name
+
+    def mask(self,frame,data):
+        if not data.any(): raise ValueError("Mask is empty")
+        ref=self.save(uuid4().hex+".png",data.astype("uint8")*255)
+        self.masks[ref]=frame
+        return dict(id=uuid4().hex,frame=frame,mask=ref,label="unknown")
+
+    def ready(self,result):
+        self.info.update(result=result,status="ready")
+
+
+class Pipeline:
+    def __init__(self,root,models:Provider,physics,revision,max_frames):
+        self.root=Path(root)
+        self.models=models
+        self.physics=physics
+        self.revision=revision
+        self.max_frames=max_frames
+        self.jobs={}
+
+    def new(self):
+        j=Job(self.root,self.revision)
+        self.jobs[j.id]=j
+        return j
+
+    def artifact(self,ref):
+        if not re.fullmatch(r"[a-f0-9]{32}/[a-zA-Z0-9_-]+[.](png|npy|glb)",ref):
+            raise ValueError("Invalid artifact reference")
+        key,name=ref.split("/")
+        if key not in self.jobs or name not in self.jobs[key].assets:
+            raise ValueError("Unknown or expired artifact")
+        return self.jobs[key].dir/name
+
+    def image(self,ref):
+        return rgb(self.artifact(ref).read_bytes())
+
+    def read_mask(self,ref,frame):
+        owner=self.jobs[ref.split("/")[0]]
+        if owner.masks.get(ref)!=frame: raise ValueError("Mask belongs to a different frame")
+        return self.image(ref)[:,:,0]>0
+
+    def prepare(self,j,files,video,full):
+        images=list(video_frames(video,self.max_frames)) if video else [rgb(data) for data in files]
+        j.frames=[j.save(f"frame{i}.png",im) for i,im in enumerate(images)]
+        j.info["stage"]="geometry"
+        views=self.models.geometry(images)
+        records=[]
+        for i,(world,cam,pose) in enumerate(views):
+            if cam.shape!=images[i].shape or world.shape!=cam.shape: raise ValueError("Geometry grid mismatch")
+            records.append(dict(frame=j.frames[i],camera=j.save(f"camera{i}.npy",cam),
+                world=j.save(f"world{i}.npy",world),pose=pose.tolist()))
+        if len(views)!=len(images): raise ValueError("Missing geometry views")
+        if not full:
+            j.ready(dict(views=records))
+            return
+        j.views=records
+        j.info["stage"]="segmentation"
+        masks=[self.models.segment(im,[],None,None) for im in images]
+        candidates=[]
+        for track in associate(views,masks):
+            i,k=max(track,key=lambda pair:masks[pair[0]][pair[1]].sum())
+            candidates.append(j.mask(j.frames[i],masks[i][k]))
+        j.info.update(candidates=candidates,result=dict(frames=j.frames),status="awaiting_selection")
+
+    def finish(self,j,selection):
+        j.info["stage"]="objects"
+        views=[(np.load(self.artifact(v["world"])),np.load(self.artifact(v["camera"])),np.asarray(v["pose"])) for v in j.views]
+        instances=[]
+        for item in selection.objects:
+            idx=j.frames.index(item.frame)
+            mask=self.read_mask(item.mask,item.frame)
+            mesh=self.models.object(self.image(item.frame),mask,views[idx][1])
+            instances.append((item.id,item.label,idx,mask,mesh))
+        j.info["stage"]="assembly-and-physics"
+        j.scene=assemble(views,instances,j.save,self.physics)
+        json.dumps(j.scene,allow_nan=False)
+        j.ready(dict(manifest=f"/scenes/{j.id}/manifest"))
+
+    def segment(self,j,frame,points,box,prior):
+        image=self.image(frame)
+        h,w=image.shape[:2]
+        if any(len(p)!=3 or not (0<=p[0]<w and 0<=p[1]<h and p[2] in (0,1)) for p in points):
+            raise ValueError("Invalid point coordinates or sign")
+        if box is not None and not (len(box)==4 and 0<=box[0]<box[2]<=w and 0<=box[1]<box[3]<=h):
+            raise ValueError("Invalid box")
+        masks=self.models.segment(image,points,box,self.read_mask(prior,frame) if prior else None)
+        j.info["candidates"]=[j.mask(frame,m) for m in masks]
+        j.ready(dict(frame=frame))
+
+    def object(self,j,frame,mask,points):
+        image=self.image(frame)
+        data=np.load(BytesIO(points),allow_pickle=False)
+        if not isinstance(data,np.ndarray) or data.shape!=image.shape or mask.shape!=image.shape[:2]:
+            raise ValueError("Object inputs must use the same pixel grid")
+        mesh=self.models.object(image,mask,data)
+        j.ready(dict(asset=j.save("object.glb",mesh),space="opencv-camera",transform=np.eye(4).tolist()))
