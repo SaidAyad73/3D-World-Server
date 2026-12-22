@@ -43,15 +43,6 @@ def external_objects(device, config, budget_mib, python):
             ):
                 env.pop(key, None)
             env["PATH"] = str(executable.parent) + os.pathsep + env["PATH"]
-            if cuda_home := env.get("CUDA_HOME"):
-                headers = Path(cuda_home) / "targets/x86_64-linux/include"
-                if (headers / "cuda_runtime_api.h").is_file():
-                    existing = env.get("CPLUS_INCLUDE_PATH")
-                    env["CPLUS_INCLUDE_PATH"] = (
-                        str(headers) + os.pathsep + existing
-                        if existing
-                        else str(headers)
-                    )
             env["PYTHONNOUSERSITE"] = "1"
             result = subprocess.run(command, env=env, check=False)
             if result.returncode:
@@ -75,6 +66,13 @@ def external_objects(device, config, budget_mib, python):
 
 def main(folder, device, config, budget_mib):
     """Load the heavy adapter only in the worker process."""
+    if cuda_home := os.environ.get("CUDA_HOME"):
+        headers = Path(cuda_home) / "targets/x86_64-linux/include"
+        if (headers / "cuda_runtime_api.h").is_file():
+            existing = os.environ.get("CPLUS_INCLUDE_PATH")
+            os.environ["CPLUS_INCLUDE_PATH"] = (
+                str(headers) + os.pathsep + existing if existing else str(headers)
+            )
     from sam3d import _object_pipeline
 
     root = Path(folder)
