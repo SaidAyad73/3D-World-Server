@@ -51,6 +51,7 @@ class Job:
         self.frames = []
         self.assets = set()
         self.masks = {}
+        self.camera_frames = {}
         self.scene = None
 
     def save(self, name, data):
@@ -114,6 +115,14 @@ class Pipeline:
             raise ValueError("Mask belongs to a different frame")
         return self.image(ref)[:, :, 0] > 0
 
+    def camera_bytes(self, ref, frame):
+        """Only serve camera-space XYZ recorded for this exact frame."""
+        path = self.artifact(ref)
+        owner = self.jobs[ref.split("/")[0]]
+        if owner.camera_frames.get(ref) != frame:
+            raise ValueError("Camera point map does not belong to this frame")
+        return path.read_bytes()
+
     def prepare(self, j, files, video, full):
         """Decode views, estimate geometry and optionally propose objects."""
         images = (
@@ -150,6 +159,7 @@ class Pipeline:
                     ),
                 }
             )
+        j.camera_frames = {record["camera"]: record["frame"] for record in records}
         if not full:
             j.ready({"views": records})
             return

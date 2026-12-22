@@ -236,7 +236,7 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
             if mask
             else core.read_mask(mask_ref, ref)
         )
-        data = await points.read() if points else core.artifact(points_ref).read_bytes()
+        data = await points.read() if points else core.camera_bytes(points_ref, ref)
         return submit(j, "objects", core.object, ref, binary, data)
 
     @app.post("/physics-estimates", status_code=202)

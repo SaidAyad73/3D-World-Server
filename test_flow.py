@@ -110,6 +110,24 @@ def test_scene(tmp_path, kind):
             root + "/assets/" + assets[0]
         ).content.startswith(b"glTF")
         view = post("/geometry", files=[("images", photo)])["result"]["views"][0]
+        for frame, points_ref in [
+            (candidate["frame"], view["camera"]),
+            (view["frame"], view["world"]),
+        ]:
+            response = c.post(
+                "/objects",
+                data={
+                    "frame": frame,
+                    "mask_ref": candidate["mask"]
+                    if frame == candidate["frame"]
+                    else post("/segmentations", data={"frame": frame})["candidates"][0][
+                        "mask"
+                    ],
+                    "points_ref": points_ref,
+                },
+            )
+            assert response.status_code == 422
+            assert "Camera point map" in response.text
         mask = post("/segmentations", data={"frame": view["frame"]})["candidates"][0]
         assert post(
             "/objects",
