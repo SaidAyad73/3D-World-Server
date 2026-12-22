@@ -1,3 +1,4 @@
+import os
 from functools import partial
 
 import uvicorn
@@ -27,7 +28,12 @@ def build():
             confidence=confidence,
             overlap=overlap,
         ),
-        partial(Sam3DAdapter, config=required("OBJECT_MODEL_CONFIG")),
+        partial(
+            Sam3DAdapter,
+            config=required("OBJECT_MODEL_CONFIG"),
+            budget_mib=int(required("OBJECT_VRAM_MIB")),
+            python=os.environ.get("OBJECT_PYTHON"),
+        ),
     )
     if int(required("MAX_FRAMES")) < 1:
         raise ValueError("MAX_FRAMES must be positive")

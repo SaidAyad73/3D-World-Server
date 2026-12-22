@@ -2,7 +2,7 @@
 
 import gc
 import os
-from pathlib import Path
+from dataclasses import asdict
 
 import numpy as np
 from PIL import Image
@@ -40,14 +40,21 @@ class VGGTAdapter(SceneReconstructor):
 
 
 class Sam3DAdapter(ObjectReconstructor):
-    capabilities = Capabilities(("image", "mask"), ("camera_xyz",), ("glb",), 1)
+    capabilities = Capabilities(("image", "mask", "camera_xyz"), (), ("glb",), 1)
 
-    def __init__(self, device, config):
-        self.predict = _object_pipeline(device, config)
+    def __init__(self, device, config, budget_mib, python=None):
+        if python:
+            from object_worker import external_objects
+
+            self.predict = external_objects(device, config, budget_mib, python)
+        else:
+            from sam3d import _object_pipeline
+
+            self.predict = _object_pipeline(device, config, budget_mib)
 
     def __call__(self, image, mask=None, camera_xyz=None):
         self.capabilities.check(image=image, mask=mask, camera_xyz=camera_xyz)
-        return _reconstruct(self.predict, image, mask, camera_xyz)
+        return self.predict(image, mask, camera_xyz)
 
 
 def grid_points(height, width, side):
@@ -145,26 +152,6 @@ class Sam3(ObjectSegmenter):
             )
 
 
-def _object_pipeline(device, config):
-    """Instantiate a trusted local SAM 3D pipeline on CUDA."""
-    import torch
-
-    if device != "cuda" or not torch.cuda.is_available():
-        raise RuntimeError(
-            "Object reconstruction requires MODEL_DEVICE=cuda and an NVIDIA GPU"
-        )
-    config_path = Path(config).resolve(strict=True)
-    from hydra.utils import instantiate
-    from omegaconf import OmegaConf
-
-    # Hydra configs instantiate Python classes. This path is trusted server input only.
-    config = OmegaConf.load(config_path)
-    config.workspace_dir = str(config_path.parent)
-    config.rendering_engine = "pytorch3d"
-    config.compile_model = False
-    return partial(_reconstruct, instantiate(config))
-
-
 def _pad(image, side):
     """Fit each view to the VGGT square grid, retaining the inverse crop."""
     frame = Image.fromarray(image)
@@ -212,21 +199,37 @@ class Models:
             segmenter,
             objects,
         )
+        self.stages = {}
+        for name, loader in (
+            ("geometry", geometry),
+            ("segmentation", segmenter),
+            ("objects", objects),
+        ):
+            if loader is not None:
+                self.stages[name] = getattr(loader, "func", loader).capabilities
         self._loader = None
         self._model = None
+
+    def describe(self):
+        """Expose declarations without loading weights."""
+        return {name: asdict(cap) for name, cap in self.stages.items()}
 
     def release(self):
         """Drop the active model and reclaim unused GPU storage."""
         if self._model is not None:
-            import torch
+            import sys
+
+            torch = sys.modules.get("torch")
 
             self._loader = self._model = None
             gc.collect()
-            if torch.cuda.is_available():
+            if torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
     def _use(self, loader):
         """Keep the current loader resident until the requested stage changes."""
+        if loader is None:
+            raise ValueError("Requested model is disabled")
         if loader is not self._loader:
             self.release()
             self._model = loader(self.device)
@@ -235,15 +238,37 @@ class Models:
 
     def geometry(self, images):
         """Delegate view estimation to the configured geometry adapter."""
+        cap = self.stages.get("geometry")
+        if cap and cap.max_views and len(images) > cap.max_views:
+            raise ValueError("Too many views for geometry adapter")
         return self._use(self.geometry_loader)(images)
 
     def segment(self, image, points, box, prior):
         """Run the injected segmentation adapter on source pixels."""
-        return self._use(self.segment_loader)(image, points, box, prior)
+        cap = self.stages.get("segmentation")
+        if cap is None:
+            raise ValueError("Segmentation disabled")
+        prompts = {
+            k: v
+            for k, v in {"points": points or None, "box": box, "prior": prior}.items()
+            if v is not None
+        }
+        cap.check(image=image, **prompts)
+        if not prompts and "automatic" not in cap.outputs:
+            raise ValueError("Automatic segmentation unsupported")
+        return self._use(self.segment_loader)(image, **prompts)
 
     def object(self, image, mask, camera_xyz):
         """Delegate mesh generation to the configured object adapter."""
-        return self._use(self.object_loader)(image, mask, camera_xyz)
+        cap = self.stages.get("objects")
+        if cap is None:
+            raise ValueError("Object reconstruction disabled")
+        args = {
+            k: v
+            for k, v in {"mask": mask, "camera_xyz": camera_xyz}.items()
+            if cap.accepts(k) and v is not None
+        }
+        return self._use(self.object_loader)(image, **args)
 
 
 def _vggt_views(model, images: list[np.ndarray]):
@@ -275,49 +300,3 @@ def _vggt_views(model, images: list[np.ndarray]):
         _unproject(*view)
         for view in zip(images, crops, depths, cameras, poses, strict=True)
     ]
-
-
-def _reconstruct(pipeline, image, mask, camera_xyz):
-    """Return a textured GLB with the predicted pose baked into OpenCV camera space."""
-    import torch
-
-    if (
-        (camera_xyz is not None and camera_xyz.shape != image.shape)
-        or mask.shape != image.shape[:2]
-        or not mask.any()
-    ):
-        raise ValueError(
-            "Object reconstruction needs aligned RGB, XYZ and a nonempty mask"
-        )
-    from sam3d_objects.utils.visualization import SceneVisualizer
-
-    # External point maps must already be in PyTorch3D conventions (left, up, forward).
-    axes = np.array([-1, -1, 1], dtype=np.float32)
-    rgba = np.dstack([image, mask.astype(bool).astype(np.uint8) * 255])
-    out = pipeline.run(
-        rgba,
-        pointmap=None
-        if camera_xyz is None
-        else torch.from_numpy(camera_xyz.astype(np.float32) * axes),
-        with_mesh_postprocess=False,
-        with_texture_baking=True,
-        with_layout_postprocess=False,
-        use_vertex_color=False,
-    )
-    mesh = out["glb"]
-    if mesh is None or mesh.is_empty:
-        raise RuntimeError("Object model produced no mesh")
-    # Undo to_glb's (x, y, z) -> (x, z, -y) before applying the learned pose.
-    local = np.asarray(mesh.vertices)[:, [0, 2, 1]] * [1, -1, 1]
-    device = out["rotation"].device
-    with torch.no_grad():
-        cloud = SceneVisualizer.object_pointcloud(
-            points_local=torch.as_tensor(local, device=device, dtype=torch.float32)[
-                None
-            ],
-            quat_l2c=out["rotation"].float(),
-            trans_l2c=out["translation"].float(),
-            scale_l2c=out["scale"].float(),
-        )
-        mesh.vertices = cloud.points_list()[0].cpu().numpy() * axes
-    return mesh.export(file_type="glb")

@@ -225,8 +225,15 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
         points_ref: str = Form(""),
     ):
         """Submit aligned image, mask and geometry inputs."""
-        if bool(mask) == bool(mask_ref) or bool(points) == bool(points_ref):
+        if (mask and mask_ref) or (points and points_ref):
             raise ValueError("Supply mask and camera XYZ uploads or references")
+        cap = core.models.stages.get("objects")
+        if not cap:
+            raise ValueError("Object reconstruction disabled")
+        if (mask or mask_ref) and not cap.accepts("mask"):
+            raise ValueError("Object adapter does not accept a mask")
+        if (points or points_ref) and not cap.accepts("camera_xyz"):
+            raise ValueError("Object adapter does not accept camera points")
         j = core.new()
         ref = await source(j, image, frame)
         if mask_ref:
@@ -235,8 +242,16 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
             rgb(await mask.read())[:, :, 0] > 0
             if mask
             else core.read_mask(mask_ref, ref)
+            if mask_ref
+            else None
         )
-        data = await points.read() if points else core.camera_bytes(points_ref, ref)
+        data = (
+            await points.read()
+            if points
+            else core.camera_bytes(points_ref, ref)
+            if points_ref
+            else None
+        )
         return submit(j, "objects", core.object, ref, binary, data)
 
     @app.post("/physics-estimates", status_code=202)

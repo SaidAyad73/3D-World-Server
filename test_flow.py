@@ -12,10 +12,16 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from api import create_app
+from contracts import Capabilities, ObjectReconstructor
 from pipeline import Pipeline
 
 
 class Fixture:
+    stages = {"objects": Capabilities(("image", "mask", "camera_xyz"), (), ("glb",), 1)}
+
+    def describe(self):
+        return {}
+
     def geometry(self, images):
         results = []
         for image in images:
@@ -171,8 +177,11 @@ def test_injected_segmenter():
 
     def load(device):
         calls.append(device)
-        return Fixture().segment
+        return lambda image, **kw: Fixture().segment(
+            image, kw.get("points"), kw.get("box"), kw.get("prior")
+        )
 
+    load.capabilities = Capabilities(("image",), (), ("masks", "automatic"))
     models = Models("test-device", None, load, None)
     for _ in range(2):
         assert models.segment(np.zeros((64, 64, 3)), [], None, None)[0].any()
@@ -199,18 +208,50 @@ def test_reject_invalid_provider_outputs(tmp_path):
         core.segment(job, frame, [], None, None)
 
 
-def test_independent_geometry_and_object_adapters():
+class ImageMesh(ObjectReconstructor):
+    capabilities = Capabilities(("image",), (), ("glb",), 1)
+
+    def __init__(self, device):
+        self.device = device
+
+    def __call__(self, image, mask=None, camera_xyz=None):
+        self.capabilities.check(image=image, mask=mask, camera_xyz=camera_xyz)
+        return Fixture().object(image, mask, camera_xyz)
+
+
+def test_rgb_only_skips_unused_stages(tmp_path):
     from models import Models
 
-    for method, inputs in [("geometry", ([1],)), ("object", (1, 2, 3))]:
+    models = Models("cpu", None, None, ImageMesh)
+    core = Pipeline(tmp_path, models, None, "test", 1)
+    job = core.new()
+    ref = job.save("frame.png", np.zeros((8, 8, 3), np.uint8))
+    core.object(job, ref, None, None)
+    assert job.info["status"] == "ready"
+    assert models.object(
+        core.image(ref), np.ones((8, 8)), np.ones((8, 8, 3))
+    ).startswith(b"glTF")
 
-        def load(device):
-            return lambda *args: args
 
-        models = Models(
-            "test",
-            load if method == "geometry" else None,
-            None,
-            load if method == "object" else None,
-        )
-        assert getattr(models, method)(*inputs) == inputs
+def test_optional_generation_and_reuse(tmp_path):
+    class OptionalMesh(Fixture):
+        stages = {
+            "objects": Capabilities(("image",), ("mask", "camera_xyz"), ("glb",)),
+            "geometry": Capabilities(("images",), (), ("camera_xyz",)),
+            "segmentation": Capabilities(("image",), (), ("automatic", "masks")),
+        }
+
+        def object(self, image, mask, camera_xyz):
+            assert mask.any() and camera_xyz.shape == image.shape
+            return super().object(image, mask, camera_xyz)
+
+    core = Pipeline(tmp_path, OptionalMesh(), None, "test", 1)
+    job = core.new()
+    ref = job.save("frame.png", np.zeros((64, 64, 3), np.uint8))
+    core.object(job, ref, None, None)
+    assert job.info["status"] == "ready"
+    core.models.geometry = lambda *args: pytest.fail("recomputed")
+    core.models.segment = lambda *args: pytest.fail("recomputed")
+    xyz = io.BytesIO()
+    np.save(xyz, np.ones((64, 64, 3)))
+    core.object(job, ref, np.ones((64, 64), bool), xyz.getvalue())

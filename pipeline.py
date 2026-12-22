@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from assembly import assemble, associate
-from contracts import PhysicsEstimator
+from contracts import PhysicsEstimator, View
 
 
 def rgb(data):
@@ -135,11 +135,25 @@ class Pipeline:
         geometry = self.models.geometry(images)
         if len(geometry) != len(images):
             raise ValueError("Geometry must return one view per frame")
+        geometry = [v if isinstance(v, View) else View(*v) for v in geometry]
+        if len({v.units for v in geometry}) != 1 or geometry[0].units not in (
+            "relative",
+            "m",
+        ):
+            raise ValueError("Inconsistent or unsupported geometry units")
         views = [view[:3] for view in geometry]
         records = []
         for i, (world, cam, pose) in enumerate(views):
             if cam.shape != images[i].shape or world.shape != cam.shape:
                 raise ValueError("Geometry grid mismatch")
+            k = geometry[i].intrinsics
+            if (
+                pose.shape != (4, 4)
+                or k.shape != (3, 3)
+                or not np.isfinite(pose).all()
+                or not np.isfinite(k).all()
+            ):
+                raise ValueError("Invalid camera pose or calibration")
             records.append(
                 {
                     "frame": j.frames[i],
@@ -147,15 +161,10 @@ class Pipeline:
                     "world": j.save(f"world{i}.npy", world),
                     "pose": pose.tolist(),
                     "intrinsics": geometry[i][3].tolist(),
-                    "units": "relative",
+                    "units": geometry[i].units,
                     "valid": j.save(
                         f"valid{i}.png",
-                        (
-                            np.isfinite(cam).all(-1)
-                            & np.isfinite(world).all(-1)
-                            & (cam[..., 2] > 0)
-                        ).astype("uint8")
-                        * 255,
+                        geometry[i].valid.astype("uint8") * 255,
                     ),
                 }
             )
@@ -229,22 +238,41 @@ class Pipeline:
     def object(self, j, frame, mask, points):
         """Validate uploaded point maps and produce a camera-space mesh."""
         image = self.image(frame)
-        data = np.load(BytesIO(points), allow_pickle=False)
+        # The standalone mesh endpoint has no assembly or review consumers.
+        cap = self.models.stages["objects"]
+        if mask is None and cap.accepts("mask"):
+            segmenter = self.models.stages.get("segmentation")
+            if segmenter and "automatic" in segmenter.outputs:
+                j.info["stage"] = "segmentation"
+                masks = self.models.segment(image, [], None, None)
+                if len(masks) != 1:
+                    raise ValueError(
+                        "Supply an explicit mask for object reconstruction when detection is ambiguous"
+                    )
+                mask = masks[0]
+        data = (
+            np.load(BytesIO(points), allow_pickle=False) if points is not None else None
+        )
         if (
-            not isinstance(data, np.ndarray)
-            or data.shape != image.shape
-            or mask.shape != image.shape[:2]
+            data is None
+            and cap.accepts("camera_xyz")
+            and "geometry" in self.models.stages
         ):
-            raise ValueError("Object inputs must use the same pixel grid")
-        if (
-            data.dtype.kind != "f"
-            or not mask.any()
-            or not np.isfinite(data[mask]).all()
-            or (data[mask, 2] <= 0).any()
-        ):
-            raise ValueError(
-                "Expected nonempty mask and finite, positive-depth camera points"
-            )
+            j.info["stage"] = "geometry"
+            data = self.models.geometry([image])[0][1]
+        j.info["stage"] = "objects"
+        if mask is not None and (mask.shape != image.shape[:2] or not mask.any()):
+            raise ValueError("Expected nonempty mask on image grid")
+        if data is not None:
+            if (
+                not isinstance(data, np.ndarray)
+                or data.shape != image.shape
+                or data.dtype.kind != "f"
+            ):
+                raise ValueError("Expected floating camera XYZ on image grid")
+            selected = data[mask] if mask is not None else data
+            if not np.isfinite(selected).all() or (selected[..., 2] <= 0).any():
+                raise ValueError("Expected finite, positive-depth camera points")
         mesh = self.models.object(image, mask, data)
         j.ready(
             {
