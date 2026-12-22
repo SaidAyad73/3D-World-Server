@@ -34,4 +34,4 @@ BUILD_NO_CUDA=1 pip_install --no-build-isolation "$(grep '^gsplat @ ' requiremen
 pip_install --no-deps 'git+https://github.com/EasternJournalist/utils3d.git@3913c65d81e05e47b9f367250cf8c0f7462a0900' \
   "$(grep '^MoGe @ ' requirements.txt)" -e .
 python patching/hydra
-LIDRA_SKIP_INIT=true python -c 'from pytorch3d import _C; from sam3d_objects.pipeline.inference_pipeline_pointmap import InferencePipelinePointMap; from sam3d_objects.utils.visualization import SceneVisualizer'
+LIDRA_SKIP_INIT=true python -c 'import torch; from pytorch3d import _C; from sam3d_objects.pipeline.inference_pipeline_pointmap import InferencePipelinePointMap; from sam3d_objects.utils.visualization import SceneVisualizer'
