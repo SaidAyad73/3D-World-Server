@@ -10,15 +10,14 @@ from physics import Physics, component_schema
 from pipeline import Pipeline
 
 
-def build():
-    """Bind configuration to the selected inference and physics providers."""
-    load_dotenv()
+def default_models():
+    """Configure the bundled adapters for a default deployment."""
     side = int(required("MASK_GRID_SIDE"))
     confidence = float(required("MASK_MIN_SCORE"))
     overlap = float(required("MASK_DUPLICATE_IOU"))
     if side < 1 or not 0 <= confidence <= 1 or not 0 < overlap <= 1:
         raise ValueError("Set a positive grid size, score in [0,1] and IoU in (0,1]")
-    models = Models(
+    return Models(
         required("MODEL_DEVICE"),
         partial(VGGTAdapter, checkpoint=required("GEOMETRY_MODEL")),
         partial(
@@ -35,20 +34,31 @@ def build():
             python=os.environ.get("OBJECT_PYTHON"),
         ),
     )
-    if int(required("MAX_FRAMES")) < 1:
+
+
+def default_physics():
+    """Bind the optional-attribute estimator to client-owned schema."""
+    return Physics(
+        required("OPENAI_BASE_URL"),
+        required("OPENAI_API_KEY"),
+        required("OPENAI_MODEL"),
+        float(required("LLM_TIMEOUT_SECONDS")),
+        component_schema(required("CLIENT_CONTRACT")),
+    )
+
+
+def build(models_factory=default_models, physics_factory=default_physics):
+    """Wire an application using provider factories supplied by the deployment."""
+    load_dotenv()
+    max_frames = int(required("MAX_FRAMES"))
+    if max_frames < 1:
         raise ValueError("MAX_FRAMES must be positive")
     pipeline = Pipeline(
         required("DATA_DIR"),
-        models,
-        Physics(
-            required("OPENAI_BASE_URL"),
-            required("OPENAI_API_KEY"),
-            required("OPENAI_MODEL"),
-            float(required("LLM_TIMEOUT_SECONDS")),
-            component_schema(required("CLIENT_CONTRACT")),
-        ),
+        models_factory(),
+        physics_factory(),
         required("MODEL_REVISION"),
-        int(required("MAX_FRAMES")),
+        max_frames,
     )
     return create_app(
         pipeline,
