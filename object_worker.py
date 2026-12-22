@@ -43,6 +43,15 @@ def external_objects(device, config, budget_mib, python):
             ):
                 env.pop(key, None)
             env["PATH"] = str(executable.parent) + os.pathsep + env["PATH"]
+            if cuda_home := env.get("CUDA_HOME"):
+                headers = Path(cuda_home) / "targets/x86_64-linux/include"
+                if (headers / "cuda_runtime_api.h").is_file():
+                    existing = env.get("CPLUS_INCLUDE_PATH")
+                    env["CPLUS_INCLUDE_PATH"] = (
+                        str(headers) + os.pathsep + existing
+                        if existing
+                        else str(headers)
+                    )
             env["PYTHONNOUSERSITE"] = "1"
             result = subprocess.run(command, env=env, check=False)
             if result.returncode:

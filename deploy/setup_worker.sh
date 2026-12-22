@@ -5,6 +5,12 @@ set -euo pipefail
 : "${CUDA_HOME:?Set the CUDA toolkit path for PyTorch3D and gsplat}"
 : "${MAX_JOBS:?Set the number of parallel CUDA build jobs}"
 : "${TORCH_CUDA_ARCH_LIST:?Set the target GPU architecture}"
+# Conda stores the CUDA runtime headers under targets, which the host
+# compiler does not search automatically when gsplat builds its extension.
+cuda_targets_include="$CUDA_HOME/targets/x86_64-linux/include"
+if [[ -f "$cuda_targets_include/cuda_runtime_api.h" ]]; then
+  export CPLUS_INCLUDE_PATH="$cuda_targets_include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+fi
 cd "$SAM3D_SOURCE"
 python -c 'import sys; assert sys.version_info[:2] == (3, 11), "Worker requires Python 3.11"'
 if [[ $(git rev-parse HEAD) != f91db411c50efee93d8db7aeb323885650f6f722 ]]; then
@@ -27,8 +33,9 @@ pip_install 'numpy<2' astor==0.8.1 easydict==1.13 einops-exts==0.0.4 \
   seaborn==0.13.2 'plyfile<1.1.3' trimesh pyvista plotly imageio safetensors \
   'huggingface_hub<1' 'torchmetrics<1.6' 'setuptools<76' 'pillow>=11' \
   'kaolin==0.17.0' -f https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.5.1_cu121.html
-# Use the upstream pinned extension and let gsplat compile kernels on first use.
+# Compile the pinned gsplat extension during setup so inference can use its cache.
 BUILD_NO_CUDA=1 pip_install --no-build-isolation "$(grep '^gsplat @ ' requirements.inference.txt)"
+python -c 'import torch; from gsplat.cuda._backend import _C; assert _C is not None'
 # The upstream metapackage also requests training, notebook and demo packages.
 # Install just the inference imports above and MoGe's pinned geometry helper.
 pip_install --no-deps 'git+https://github.com/EasternJournalist/utils3d.git@3913c65d81e05e47b9f367250cf8c0f7462a0900' \
