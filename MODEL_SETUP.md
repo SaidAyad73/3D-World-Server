@@ -47,7 +47,7 @@ Set `OBJECT_VRAM_MIB` to a positive integer within the device's physical memory.
 
 The adapter requires an aligned camera XYZ map. It bypasses the unused internal depth model and loads weights into CPU RAM. Allow enough host memory for the model, checkpoint reads and transfers. Forward hooks move each active network to the GPU and return it to the host after use, including on errors. This conservatively leaves space for activations and texture baking at the cost of transfer time.
 
-Sampling uses native BF16 autocast and BF16 linear and convolution weights. Normalization, geometric transforms, pose conversion and custom decoders retain FP32 for precision and compatibility outside autocast. The adapter disables the released sparse decoders' internal FP16 conversion. Memory exhaustion stops the job with the stage, configured limit, available VRAM and measured PyTorch peak. There is no automatic retry or quality reduction. Validate on target hardware with the original texture settings.
+Sparse structure sampling uses native BF16 autocast and BF16 linear and convolution weights. Structured latent sampling stays in FP32 because the installed spconv build failed to select a BF16 convolution kernel on the L4. Normalization, geometric transforms, pose conversion and custom decoders retain FP32 for precision and compatibility outside autocast. The adapter disables the released sparse decoders' internal FP16 conversion. Memory exhaustion stops the job with the stage, configured limit, available VRAM and measured PyTorch peak. There is no automatic retry or quality reduction. Validate on target hardware with the original texture settings.
 
 
 ## Separate object worker

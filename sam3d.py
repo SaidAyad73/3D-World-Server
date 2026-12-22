@@ -65,7 +65,7 @@ def _page_weights(pipeline, torch):
             continue
         # Only upstream sampling runs under autocast. Sparse mesh and Gaussian
         # decoding use custom operators outside autocast and keep their dtype.
-        if name.endswith(("_generator", "_condition_embedder")):
+        if name.startswith("ss_") and name.endswith(("_generator", "_condition_embedder")):
             for layer in model.modules():
                 if isinstance(
                     layer, (torch.nn.Linear, torch.nn.Conv2d, torch.nn.Conv3d)
@@ -132,7 +132,8 @@ def _load(config_path, torch):
         compile_model=False,
         device="cuda",
         depth_model=None,
-        dtype="bfloat16",
+        # spconv fails to select a BF16 sparse-convolution kernel on the L4.
+        dtype="float32",
         shape_model_dtype="bfloat16",
         slat_decoder_gs_4_config_path=None,
         slat_decoder_gs_4_ckpt_path=None,
@@ -143,8 +144,8 @@ def _load(config_path, torch):
     pipeline = PagedPipeline(*factory.args, **factory.keywords)
     _page_weights(pipeline, torch)
     _LOG.info(
-        "SAM 3D BF16 sampling and linear/convolution weights. FP32 retained "
-        "for normalization, geometry, pose and custom decoding outside autocast."
+        "SAM 3D BF16 sparse structure sampling. FP32 retained for structured "
+        "latent sampling (spconv), geometry, pose and custom decoding."
     )
     return pipeline
 
