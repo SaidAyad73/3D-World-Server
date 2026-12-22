@@ -40,3 +40,11 @@ The [VGGT](https://github.com/facebookresearch/vggt) adapter resamples depth ont
 The L4 validation exercised the VGGT and SAM 3 adapters with Python 3.13, PyTorch 2.14.1+cu130 and Transformers 5.24.1. The runtime supplied NumPy and VGGT was installed without its pinned dependencies. This run does not certify the combined SAM 3D environment above.
 
 If the active environment changes, restart the worker. Installations, gated downloads, GPU inference and memory consumption require verification on the target host.
+
+## Object adapter memory policy
+
+Set `OBJECT_VRAM_MIB` to a positive integer within the device's physical memory. Leave space for driver and non-PyTorch allocations. The limit covers the PyTorch CUDA allocator during checkpoint loading and reconstruction. It cannot cap allocations made directly by external CUDA libraries. Run one serial worker per process. PyTorch 2.5 has no allocator fraction getter, so this adapter assumes sole ownership and restores the unrestricted allocator when idle. Newer versions restore the previous limit.
+
+The adapter requires an aligned camera XYZ map. It bypasses the unused internal depth model and loads weights into CPU RAM. Allow enough host memory for the model, checkpoint reads and transfers. Forward hooks move each active network to the GPU and return it to the host after use, including on errors. This conservatively leaves space for activations and texture baking at the cost of transfer time.
+
+Sampling uses native BF16 autocast and BF16 linear and convolution weights. Normalization, geometric transforms, pose conversion and custom decoders retain FP32 for precision and compatibility outside autocast. The adapter disables the released sparse decoders' internal FP16 conversion. Memory exhaustion stops the job with the stage, configured limit, available VRAM and measured PyTorch peak. There is no automatic retry or quality reduction. Validate on target hardware with the original texture settings.
