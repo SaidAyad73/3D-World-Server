@@ -179,3 +179,20 @@ def test_reject_invalid_provider_outputs(tmp_path):
     core.models.segment = lambda *args: [np.ones((5, 4), bool)]
     with pytest.raises(ValueError, match="misaligned"):
         core.segment(job, frame, [], None, None)
+
+
+def test_independent_geometry_and_object_adapters():
+    from models import Models
+
+    for method, inputs in [("geometry", ([1],)), ("object", (1, 2, 3))]:
+
+        def load(device):
+            return lambda *args: args
+
+        models = Models(
+            "test",
+            load if method == "geometry" else None,
+            None,
+            load if method == "object" else None,
+        )
+        assert getattr(models, method)(*inputs) == inputs

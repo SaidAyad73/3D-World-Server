@@ -2,6 +2,7 @@
 
 import gc
 import os
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +21,7 @@ def _geometry_model(device, checkpoint):
     """Load the selected VGGT checkpoint for inference."""
     from vggt.models.vggt import VGGT
 
-    return VGGT.from_pretrained(checkpoint).eval().to(device)
+    return partial(_vggt_views, VGGT.from_pretrained(checkpoint).eval().to(device))
 
 
 def grid_points(height, width, side):
@@ -129,7 +130,7 @@ def _object_pipeline(device, config):
     config.workspace_dir = str(config_path.parent)
     config.rendering_engine = "pytorch3d"
     config.compile_model = False
-    return instantiate(config)
+    return partial(_reconstruct, instantiate(config))
 
 
 def _pad(image, side):
@@ -200,81 +201,89 @@ class Models:
             self._loader = loader
         return self._model
 
-    def geometry(self, images: list[np.ndarray]):
-        """Recover camera and world point maps for all input views."""
-        import torch
-        from vggt.utils.pose_enc import pose_encoding_to_extri_intri
-
-        model = self._use(self.geometry_loader)
-        # VGGT's native grid spans 37 patches of 14 pixels.
-        frames, crops = zip(*(_pad(image, 518) for image in images))
-        batch = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2)
-        device = next(model.parameters()).device
-        batch = batch.to(device, dtype=torch.float32) / 255
-        with torch.inference_mode():
-            use_cuda = device.type == "cuda"
-            dtype = (
-                torch.bfloat16
-                if use_cuda and torch.cuda.is_bf16_supported()
-                else torch.float16
-            )
-            with torch.autocast("cuda", enabled=use_cuda, dtype=dtype):
-                result = model(batch)
-            extrinsics, intrinsics = pose_encoding_to_extri_intri(
-                result["pose_enc"].float(), batch.shape[-2:]
-            )
-            depths = result["depth"][0, ..., 0].float().cpu().numpy()
-            cameras = intrinsics[0].float().cpu().numpy()
-            poses = extrinsics[0].float().cpu().numpy()
-        return [
-            _unproject(*view)
-            for view in zip(images, crops, depths, cameras, poses, strict=True)
-        ]
+    def geometry(self, images):
+        """Delegate view estimation to the configured geometry adapter."""
+        return self._use(self.geometry_loader)(images)
 
     def segment(self, image, points, box, prior):
         """Run the injected segmentation adapter on source pixels."""
         return self._use(self.segment_loader)(image, points, box, prior)
 
     def object(self, image, mask, camera_xyz):
-        """Return a textured GLB with the predicted pose baked into OpenCV camera space."""
-        import torch
+        """Delegate mesh generation to the configured object adapter."""
+        return self._use(self.object_loader)(image, mask, camera_xyz)
 
-        if (
-            camera_xyz.shape != image.shape
-            or mask.shape != image.shape[:2]
-            or not mask.any()
-        ):
-            raise ValueError(
-                "Object reconstruction needs aligned RGB, XYZ and a nonempty mask"
-            )
-        pipeline = self._use(self.object_loader)
-        from sam3d_objects.utils.visualization import SceneVisualizer
 
-        # External point maps must already be in PyTorch3D conventions (left, up, forward).
-        axes = np.array([-1, -1, 1], dtype=np.float32)
-        rgba = np.dstack([image, mask.astype(bool).astype(np.uint8) * 255])
-        out = pipeline.run(
-            rgba,
-            pointmap=torch.from_numpy(camera_xyz.astype(np.float32) * axes),
-            with_mesh_postprocess=False,
-            with_texture_baking=True,
-            with_layout_postprocess=False,
-            use_vertex_color=False,
+def _vggt_views(model, images: list[np.ndarray]):
+    """Recover camera and world point maps for all input views."""
+    import torch
+    from vggt.utils.pose_enc import pose_encoding_to_extri_intri
+
+    # VGGT's native grid spans 37 patches of 14 pixels.
+    frames, crops = zip(*(_pad(image, 518) for image in images))
+    batch = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2)
+    device = next(model.parameters()).device
+    batch = batch.to(device, dtype=torch.float32) / 255
+    with torch.inference_mode():
+        use_cuda = device.type == "cuda"
+        dtype = (
+            torch.bfloat16
+            if use_cuda and torch.cuda.is_bf16_supported()
+            else torch.float16
         )
-        mesh = out["glb"]
-        if mesh is None or mesh.is_empty:
-            raise RuntimeError("Object model produced no mesh")
-        # Undo to_glb's (x, y, z) -> (x, z, -y) before applying the learned pose.
-        local = np.asarray(mesh.vertices)[:, [0, 2, 1]] * [1, -1, 1]
-        device = out["rotation"].device
-        with torch.no_grad():
-            cloud = SceneVisualizer.object_pointcloud(
-                points_local=torch.as_tensor(local, device=device, dtype=torch.float32)[
-                    None
-                ],
-                quat_l2c=out["rotation"].float(),
-                trans_l2c=out["translation"].float(),
-                scale_l2c=out["scale"].float(),
-            )
-            mesh.vertices = cloud.points_list()[0].cpu().numpy() * axes
-        return mesh.export(file_type="glb")
+        with torch.autocast("cuda", enabled=use_cuda, dtype=dtype):
+            result = model(batch)
+        extrinsics, intrinsics = pose_encoding_to_extri_intri(
+            result["pose_enc"].float(), batch.shape[-2:]
+        )
+        depths = result["depth"][0, ..., 0].float().cpu().numpy()
+        cameras = intrinsics[0].float().cpu().numpy()
+        poses = extrinsics[0].float().cpu().numpy()
+    return [
+        _unproject(*view)
+        for view in zip(images, crops, depths, cameras, poses, strict=True)
+    ]
+
+
+def _reconstruct(pipeline, image, mask, camera_xyz):
+    """Return a textured GLB with the predicted pose baked into OpenCV camera space."""
+    import torch
+
+    if (
+        camera_xyz.shape != image.shape
+        or mask.shape != image.shape[:2]
+        or not mask.any()
+    ):
+        raise ValueError(
+            "Object reconstruction needs aligned RGB, XYZ and a nonempty mask"
+        )
+    from sam3d_objects.utils.visualization import SceneVisualizer
+
+    # External point maps must already be in PyTorch3D conventions (left, up, forward).
+    axes = np.array([-1, -1, 1], dtype=np.float32)
+    rgba = np.dstack([image, mask.astype(bool).astype(np.uint8) * 255])
+    out = pipeline.run(
+        rgba,
+        pointmap=torch.from_numpy(camera_xyz.astype(np.float32) * axes),
+        with_mesh_postprocess=False,
+        with_texture_baking=True,
+        with_layout_postprocess=False,
+        use_vertex_color=False,
+    )
+    mesh = out["glb"]
+    if mesh is None or mesh.is_empty:
+        raise RuntimeError("Object model produced no mesh")
+    # Undo to_glb's (x, y, z) -> (x, z, -y) before applying the learned pose.
+    local = np.asarray(mesh.vertices)[:, [0, 2, 1]] * [1, -1, 1]
+    device = out["rotation"].device
+    with torch.no_grad():
+        cloud = SceneVisualizer.object_pointcloud(
+            points_local=torch.as_tensor(local, device=device, dtype=torch.float32)[
+                None
+            ],
+            quat_l2c=out["rotation"].float(),
+            trans_l2c=out["translation"].float(),
+            scale_l2c=out["scale"].float(),
+        )
+        mesh.vertices = cloud.points_list()[0].cpu().numpy() * axes
+    return mesh.export(file_type="glb")
