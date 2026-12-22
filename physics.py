@@ -5,6 +5,8 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from contracts import Capabilities, PhysicsEstimator
+
 
 class Properties(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -21,8 +23,10 @@ class Properties(BaseModel):
         return self
 
 
-class Physics:
+class Physics(PhysicsEstimator):
     """Request validated physical properties from an OpenAI-compatible API."""
+
+    capabilities = Capabilities(("label", "size"), ("units", "material"), ("physics",))
 
     def __init__(self, base, key, model, timeout):
         if not math.isfinite(timeout) or timeout <= 0:

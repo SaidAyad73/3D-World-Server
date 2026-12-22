@@ -2,11 +2,18 @@
 
 import gc
 import os
-from functools import partial
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+from contracts import (
+    Capabilities,
+    ObjectReconstructor,
+    ObjectSegmenter,
+    SceneReconstructor,
+    View,
+)
 
 
 def required(name):
@@ -17,11 +24,30 @@ def required(name):
     return value
 
 
-def _geometry_model(device, checkpoint):
-    """Load the selected VGGT checkpoint for inference."""
-    from vggt.models.vggt import VGGT
+class VGGTAdapter(SceneReconstructor):
+    capabilities = Capabilities(
+        ("images",), (), ("camera_xyz", "world_xyz", "pose", "intrinsics")
+    )
 
-    return partial(_vggt_views, VGGT.from_pretrained(checkpoint).eval().to(device))
+    def __init__(self, device, checkpoint):
+        from vggt.models.vggt import VGGT
+
+        self.model = VGGT.from_pretrained(checkpoint).eval().to(device)
+
+    def __call__(self, images):
+        self.capabilities.check(images=images)
+        return [View(*view) for view in _vggt_views(self.model, images)]
+
+
+class Sam3DAdapter(ObjectReconstructor):
+    capabilities = Capabilities(("image", "mask"), ("camera_xyz",), ("glb",), 1)
+
+    def __init__(self, device, config):
+        self.predict = _object_pipeline(device, config)
+
+    def __call__(self, image, mask=None, camera_xyz=None):
+        self.capabilities.check(image=image, mask=mask, camera_xyz=camera_xyz)
+        return _reconstruct(self.predict, image, mask, camera_xyz)
 
 
 def grid_points(height, width, side):
@@ -45,8 +71,12 @@ def proposals(masks, scores, confidence, overlap):
     return kept
 
 
-class Sam3:
+class Sam3(ObjectSegmenter):
     """Prompt the SAM 3 tracker on a grid or with user corrections."""
+
+    capabilities = Capabilities(
+        ("image",), ("points", "box", "prior"), ("masks", "automatic"), 1
+    )
 
     def __init__(self, device, checkpoint, side, confidence, overlap):
         from transformers import Sam3TrackerModel, Sam3TrackerProcessor
@@ -55,10 +85,12 @@ class Sam3:
         self.model = Sam3TrackerModel.from_pretrained(checkpoint).eval().to(device)
         self.side, self.confidence, self.overlap = side, confidence, overlap
 
-    def __call__(self, image, points, box, prior):
+    def __call__(self, image, points=None, box=None, prior=None):
         """Decode prompts and return boolean masks on the original grid."""
         import torch
 
+        self.capabilities.check(image=image, points=points, box=box, prior=prior)
+        points = points or []
         shape = image.shape[:2]
         auto = not points and box is None and prior is None
         prompts = {}
@@ -250,7 +282,7 @@ def _reconstruct(pipeline, image, mask, camera_xyz):
     import torch
 
     if (
-        camera_xyz.shape != image.shape
+        (camera_xyz is not None and camera_xyz.shape != image.shape)
         or mask.shape != image.shape[:2]
         or not mask.any()
     ):
@@ -264,7 +296,9 @@ def _reconstruct(pipeline, image, mask, camera_xyz):
     rgba = np.dstack([image, mask.astype(bool).astype(np.uint8) * 255])
     out = pipeline.run(
         rgba,
-        pointmap=torch.from_numpy(camera_xyz.astype(np.float32) * axes),
+        pointmap=None
+        if camera_xyz is None
+        else torch.from_numpy(camera_xyz.astype(np.float32) * axes),
         with_mesh_postprocess=False,
         with_texture_baking=True,
         with_layout_postprocess=False,

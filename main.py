@@ -4,7 +4,7 @@ import uvicorn
 from dotenv import load_dotenv
 
 from api import create_app
-from models import Models, Sam3, _geometry_model, _object_pipeline, required
+from models import Models, Sam3, Sam3DAdapter, VGGTAdapter, required
 from physics import Physics
 from pipeline import Pipeline
 
@@ -19,7 +19,7 @@ def build():
         raise ValueError("Set a positive grid size, score in [0,1] and IoU in (0,1]")
     models = Models(
         required("MODEL_DEVICE"),
-        partial(_geometry_model, checkpoint=required("GEOMETRY_MODEL")),
+        partial(VGGTAdapter, checkpoint=required("GEOMETRY_MODEL")),
         partial(
             Sam3,
             checkpoint=required("SEGMENTATION_MODEL"),
@@ -27,7 +27,7 @@ def build():
             confidence=confidence,
             overlap=overlap,
         ),
-        partial(_object_pipeline, config=required("OBJECT_MODEL_CONFIG")),
+        partial(Sam3DAdapter, config=required("OBJECT_MODEL_CONFIG")),
     )
     if int(required("MAX_FRAMES")) < 1:
         raise ValueError("MAX_FRAMES must be positive")

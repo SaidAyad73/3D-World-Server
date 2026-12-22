@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from assembly import assemble, associate
-from contracts import Provider
+from contracts import PhysicsEstimator
 
 
 def rgb(data):
@@ -80,7 +80,7 @@ class Job:
 
 
 class Pipeline:
-    def __init__(self, root, models: Provider, physics, revision, max_frames):
+    def __init__(self, root, models, physics: PhysicsEstimator, revision, max_frames):
         self.root = Path(root)
         self.models = models
         self.physics = physics
