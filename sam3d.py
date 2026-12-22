@@ -1,6 +1,7 @@
 """SAM 3D Objects adapter for the serial CUDA worker. Heavy imports stay lazy."""
 
 import logging
+import os
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -65,7 +66,9 @@ def _page_weights(pipeline, torch):
             continue
         # Only upstream sampling runs under autocast. Sparse mesh and Gaussian
         # decoding use custom operators outside autocast and keep their dtype.
-        if name.startswith("ss_") and name.endswith(("_generator", "_condition_embedder")):
+        if name.startswith("ss_") and name.endswith(
+            ("_generator", "_condition_embedder")
+        ):
             for layer in model.modules():
                 if isinstance(
                     layer, (torch.nn.Linear, torch.nn.Conv2d, torch.nn.Conv3d)
@@ -78,12 +81,24 @@ def _page_weights(pipeline, torch):
 
 def _load(config_path, torch):
     """Stage checkpoint tensors on host RAM instead of loading all weights on CUDA."""
+    os.environ.setdefault("SPCONV_ALGO", "native")
     from hydra.utils import instantiate
-    from omegaconf import OmegaConf
+    from omegaconf import DictConfig, ListConfig, OmegaConf
     from safetensors.torch import load_file
     from sam3d_objects.pipeline.inference_pipeline_pointmap import (
         InferencePipelinePointMap,
     )
+
+    def keep_sparse_weights_fp32(node):
+        # The published checkpoint enables FP16 on a nested sparse backbone.
+        if isinstance(node, DictConfig):
+            if node.get("use_fp16", False):
+                node.use_fp16 = False
+            for value in node.values():
+                keep_sparse_weights_fp32(value)
+        elif isinstance(node, ListConfig):
+            for value in node:
+                keep_sparse_weights_fp32(value)
 
     class PagedPipeline(InferencePipelinePointMap):
         stage = "initialization"
@@ -99,8 +114,7 @@ def _load(config_path, torch):
             """Override the pinned upstream loader's explicit CUDA safetensors read."""
             # The released mesh and Gaussian configs request FP16 outside autocast.
             # Disable their internal casting to preserve FP32 sparse operations.
-            if config.get("use_fp16", False):
-                config.use_fp16 = False
+            keep_sparse_weights_fp32(config)
             with torch.device("cpu"):
                 if not ckpt_path.endswith(".safetensors"):
                     return super().instantiate_and_load_from_pretrained(

@@ -46,10 +46,12 @@ def test_invalid_budget_does_not_change_allocator(budget):
 
 def test_only_active_network_moves_and_custom_decoder_keeps_precision():
     generator, decoder, condition = Mock(), Mock(), Mock()
+    sparse_generator = Mock()
     pipeline = SimpleNamespace(
         device="cuda",
         models={
             "ss_generator": generator,
+            "slat_generator": sparse_generator,
             "slat_decoder_mesh": decoder,
             "ss_encoder": None,
         },
@@ -58,12 +60,13 @@ def test_only_active_network_moves_and_custom_decoder_keeps_precision():
     torch = Mock()
     torch.cuda.memory_allocated.return_value = 0
     torch.nn.Linear = torch.nn.Conv2d = torch.nn.Conv3d = Mock
-    for model in (generator, decoder, condition):
+    for model in (generator, decoder, condition, sparse_generator):
         model.modules.return_value = [model]
     _page_weights(pipeline, torch)
     generator.to.assert_called_once_with(dtype=torch.bfloat16)
     condition.to.assert_called_once_with(dtype=torch.bfloat16)
     decoder.to.assert_not_called()
+    sparse_generator.to.assert_not_called()
     activate = decoder.register_forward_pre_hook.call_args.args[0]
     offload = decoder.register_forward_hook.call_args.args[0]
     assert decoder.register_forward_hook.call_args.kwargs["always_call"]
