@@ -48,3 +48,10 @@ Set `OBJECT_VRAM_MIB` to a positive integer within the device's physical memory.
 The adapter requires an aligned camera XYZ map. It bypasses the unused internal depth model and loads weights into CPU RAM. Allow enough host memory for the model, checkpoint reads and transfers. Forward hooks move each active network to the GPU and return it to the host after use, including on errors. This conservatively leaves space for activations and texture baking at the cost of transfer time.
 
 Sampling uses native BF16 autocast and BF16 linear and convolution weights. Normalization, geometric transforms, pose conversion and custom decoders retain FP32 for precision and compatibility outside autocast. The adapter disables the released sparse decoders' internal FP16 conversion. Memory exhaustion stops the job with the stage, configured limit, available VRAM and measured PyTorch peak. There is no automatic retry or quality reduction. Validate on target hardware with the original texture settings.
+
+
+## Separate object worker
+
+The orchestrator may use a recent Torch and Transformers for VGGT and SAM 3 with a separate upstream Python 3.11 and CUDA 12.1 environment for SAM 3D. In the latter environment, set `SAM3D_SOURCE`, `CUDA_HOME`, `MAX_JOBS` and `TORCH_CUDA_ARCH_LIST`. Run `bash deploy/setup_worker.sh` from the server checkout. For an L4, the CUDA architecture is 8.9. PyTorch3D builds from source and can take several minutes.
+
+Set `OBJECT_PYTHON` to the absolute path of that environment's interpreter before starting the server. A separate process loads the object adapter per reconstruction and releases all resources when it exits. Each request pays the checkpoint loading cost. The main process retains ownership of the HTTP and LLM clients.

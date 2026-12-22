@@ -8,6 +8,10 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class ModelResourceError(RuntimeError):
+    """An actionable, publishable model memory diagnostics message."""
+
+
 @dataclass(frozen=True)
 class Capabilities:
     required: tuple[str, ...]
@@ -90,7 +94,7 @@ class PhysicsEstimator(ABC):
 class Candidate(BaseModel):
     id: str
     frame: str
-    mask: str
+    mask: str | None = None
     label: str = Field(min_length=1, max_length=100)
 
 

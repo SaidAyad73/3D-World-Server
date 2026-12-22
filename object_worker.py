@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from contracts import ModelResourceError
+
 
 def external_objects(device, config, budget_mib, python):
     """Bind a trusted interpreter and checkpoint without importing its dependencies."""
@@ -31,12 +33,15 @@ def external_objects(device, config, budget_mib, python):
                 str(budget_mib),
             ]
             env = os.environ.copy()
-            for key in ("PYTHONHOME", "PYTHONPATH", "OPENAI_API_KEY", "SESSION_TOKEN"):
+            for key in ("PYTHONHOME", "PYTHONPATH", "OPENAI_API_KEY", "SESSION_TOKEN", "HF_TOKEN"):
                 env.pop(key, None)
             env["PATH"] = str(executable.parent) + os.pathsep + env["PATH"]
             env["PYTHONNOUSERSITE"] = "1"
             result = subprocess.run(command, env=env, check=False)
             if result.returncode:
+                diagnostics = root / "memory-error.txt"
+                if diagnostics.is_file():
+                    raise ModelResourceError(diagnostics.read_text(encoding="utf8"))
                 # Full traceback goes to the server's stderr, never a public response.
                 raise RuntimeError(
                     f"Object worker exited with status {result.returncode}. "
@@ -57,9 +62,13 @@ def main(folder, device, config, budget_mib):
     from sam3d import _object_pipeline
 
     root = Path(folder)
-    reconstruct = _object_pipeline(device, config, int(budget_mib))
-    with np.load(root / "inputs.npz", allow_pickle=False) as data:
-        mesh = reconstruct(data["image"], data["mask"], data["camera"])
+    try:
+        reconstruct = _object_pipeline(device, config, int(budget_mib))
+        with np.load(root / "inputs.npz", allow_pickle=False) as data:
+            mesh = reconstruct(data["image"], data["mask"], data["camera"])
+    except ModelResourceError as exc:
+        (root / "memory-error.txt").write_text(str(exc), encoding="utf8")
+        raise
     (root / "mesh.glb").write_bytes(mesh)
 
 

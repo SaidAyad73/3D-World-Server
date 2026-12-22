@@ -6,6 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
+from contracts import ModelResourceError
+
 _LOG = logging.getLogger(__name__)
 _MIB = 1024**2
 
@@ -30,7 +32,7 @@ def _budget(cuda, budget_mib, stage):
         yield
     except cuda.OutOfMemoryError as exc:
         free, _ = cuda.mem_get_info()
-        raise RuntimeError(
+        raise ModelResourceError(
             f"SAM 3D ran out of memory at {stage()}: budget={budget_mib} MiB, "
             f"available={free // _MIB} MiB, peak={cuda.max_memory_allocated() // _MIB} MiB"
         ) from exc

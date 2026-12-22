@@ -19,7 +19,8 @@ from pipeline import Pipeline
 
 class Fixture:
     stages: ClassVar = {
-        "objects": Capabilities(("image", "mask", "camera_xyz"), (), ("glb",), 1)
+        "objects": Capabilities(("image", "mask", "camera_xyz"), (), ("glb",), 1),
+        "segmentation": Capabilities(("image",), (), ("masks", "automatic")),
     }
 
     def describe(self):
@@ -297,3 +298,37 @@ def test_missing_required_and_unsupported_prompts():
         Models("cpu", None, Boxes, None).segment(
             np.ones((3, 4, 3)), [[1, 1, 1]], None, None
         )
+
+
+def test_scene_without_segmentation(tmp_path):
+    class FullFrame(Fixture):
+        stages: ClassVar = {"objects": ImageMesh.capabilities}
+
+        def segment(self, *args):
+            pytest.fail("No segmentation provider configured")
+
+        def object(self, image, mask, camera_xyz):
+            assert mask is None
+            return super().object(image, mask, camera_xyz)
+
+    app = create_app(
+        Pipeline(tmp_path, FullFrame(), physics, "test", 1),
+        "test",
+        "http://test",
+        100000,
+    )
+    with TestClient(app, headers={"Authorization": "Bearer test"}) as c:
+        photo = io.BytesIO()
+        Image.new("RGB", (64, 64)).save(photo, format="PNG")
+        pending = wait(
+            c, c.post("/scenes", files={"images": ("frame.png", photo.getvalue())})
+        )
+        selected = pending["candidates"][0]
+        assert "mask" not in selected
+        result = wait(
+            c,
+            c.put(
+                "/scenes/" + pending["id"] + "/selection", json={"objects": [selected]}
+            ),
+        )
+        assert result["status"] == "ready"

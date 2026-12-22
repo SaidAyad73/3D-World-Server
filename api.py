@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.exceptions import HTTPException as HTTPError
 
-from contracts import Estimate, Selection
+from contracts import Estimate, ModelResourceError, Selection
 from pipeline import Pipeline, rgb
 
 
@@ -86,7 +86,7 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
                 )
                 message = (
                     str(exc)
-                    if isinstance(exc, ValueError)
+                    if isinstance(exc, (ValueError, ModelResourceError))
                     else "Stage failed. Check server logs for job " + job.id
                 )
                 job.info.update(
@@ -189,8 +189,8 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
             if item.frame not in j.frames or item.id in seen:
                 raise ValueError("Invalid selection")
             seen.add(item.id)
-            core.artifact(item.mask)
-            core.read_mask(item.mask, item.frame)
+            if item.mask:
+                core.read_mask(item.mask, item.frame)
         return submit(j, "objects", core.finish, selection)
 
     async def source(j, image, frame):

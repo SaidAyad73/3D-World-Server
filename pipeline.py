@@ -173,12 +173,20 @@ class Pipeline:
             j.ready({"views": records})
             return
         j.views = records
-        j.info["stage"] = "segmentation"
-        masks = [self.models.segment(im, [], None, None) for im in images]
+        object_cap = self.models.stages.get("objects")
+        segment_cap = self.models.stages.get("segmentation")
         candidates = []
-        for track in associate(views, masks):
-            i, k = max(track, key=lambda pair: masks[pair[0]][pair[1]].sum())
-            candidates.append(j.mask(j.frames[i], masks[i][k]))
+        if segment_cap and "automatic" in segment_cap.outputs:
+            j.info["stage"] = "segmentation"
+            masks = [self.models.segment(im, [], None, None) for im in images]
+            for track in associate(views, masks):
+                i, k = max(track, key=lambda pair: masks[pair[0]][pair[1]].sum())
+                candidates.append(j.mask(j.frames[i], masks[i][k]))
+        elif object_cap and "mask" not in object_cap.required:
+            candidates = [
+                {"id": uuid4().hex, "frame": frame, "label": "unknown"}
+                for frame in j.frames
+            ]
         j.info.update(
             candidates=candidates,
             result={"frames": j.frames},
@@ -199,7 +207,7 @@ class Pipeline:
         instances = []
         for item in selection.objects:
             idx = j.frames.index(item.frame)
-            mask = self.read_mask(item.mask, item.frame)
+            mask = self.read_mask(item.mask, item.frame) if item.mask else None
             mesh = self.models.object(self.image(item.frame), mask, views[idx][1])
             instances.append((item.id, item.label, idx, mask, mesh))
         j.info["stage"] = "assembly-and-physics"
