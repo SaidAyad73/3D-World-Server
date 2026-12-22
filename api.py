@@ -110,7 +110,14 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
     @app.get("/health")
     def health():
         """Report protocol compatibility."""
-        return {"version": "1.0.0"}
+        caps = core.models.describe()
+        if core.physics is not None:
+            caps["physics"] = (
+                {"components": list(core.physics.schema["properties"])}
+                if hasattr(core.physics, "schema")
+                else {}
+            )
+        return {"version": "2.0.0", "capabilities": caps}
 
     @app.get("/jobs/{id}")
     @app.get("/scenes/{id}")

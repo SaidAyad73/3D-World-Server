@@ -2,6 +2,7 @@ import io
 import json
 import os
 import time
+from typing import ClassVar
 
 import cv2
 import jsonschema
@@ -17,7 +18,7 @@ from pipeline import Pipeline
 
 
 class Fixture:
-    stages = {"objects": Capabilities(("image", "mask", "camera_xyz"), (), ("glb",), 1)}
+    stages: ClassVar = {"objects": Capabilities(("image", "mask", "camera_xyz"), (), ("glb",), 1)}
 
     def describe(self):
         return {}
@@ -43,10 +44,8 @@ class Fixture:
 
 def physics(label, size, **kwargs):
     return {
-        "body_type": "dynamic",
-        "mass_kg": 1.0,
-        "friction": 0.45,
-        "restitution": 0.3,
+        "rigid_body": {"body_type": "dynamic", "mass_kg": 1.0},
+        "contact": {"friction": 0.45, "restitution": 0.3},
     }
 
 
@@ -110,7 +109,13 @@ def test_scene(tmp_path, kind):
         ready = wait(c, c.put(root + "/selection", json={"objects": [refined]}))
         assert ready["status"] == "ready"
         manifest = c.get(root + "/manifest").json()
-        jsonschema.validate(manifest, spec["components"]["schemas"]["Scene"])
+        jsonschema.validate(
+            manifest,
+            {
+                **spec["components"]["schemas"]["Scene"],
+                "components": spec["components"],
+            },
+        )
         assets = [o["asset"] for o in manifest["objects"] if "asset" in o]
         assert len(assets) == 1 and c.get(
             root + "/assets/" + assets[0]
@@ -147,7 +152,7 @@ def test_scene(tmp_path, kind):
             post(
                 "/physics-estimates",
                 json={"label": "ball", "size": [1, 1, 1], "units": "relative"},
-            )["result"]["mass_kg"]
+            )["result"]["rigid_body"]["mass_kg"]
             == 1
         )
         assert (
@@ -235,7 +240,7 @@ def test_rgb_only_skips_unused_stages(tmp_path):
 
 def test_optional_generation_and_reuse(tmp_path):
     class OptionalMesh(Fixture):
-        stages = {
+        stages: ClassVar = {
             "objects": Capabilities(("image",), ("mask", "camera_xyz"), ("glb",)),
             "geometry": Capabilities(("images",), (), ("camera_xyz",)),
             "segmentation": Capabilities(("image",), (), ("automatic", "masks")),

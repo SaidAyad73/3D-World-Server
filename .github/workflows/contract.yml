@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: SaidAyad73/3D-World-Client
-          ref: 6ac812e0a23780b07bd4962124b22d034d578341
+          ref: 96cb13a61657ca535ebc0b8fd4704b86c774ef50
           path: client
           sparse-checkout: openapi.yaml
           sparse-checkout-cone-mode: false

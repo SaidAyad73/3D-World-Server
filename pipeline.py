@@ -203,7 +203,7 @@ class Pipeline:
             mesh = self.models.object(self.image(item.frame), mask, views[idx][1])
             instances.append((item.id, item.label, idx, mask, mesh))
         j.info["stage"] = "assembly-and-physics"
-        j.scene = assemble(views, instances, j.save, self.physics)
+        j.scene = assemble(views, instances, j.save, self.physics, j.views[0]["units"])
         json.dumps(j.scene, allow_nan=False)
         j.ready({"manifest": f"/scenes/{j.id}/manifest"})
 

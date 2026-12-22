@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 
 from api import create_app
 from models import Models, Sam3, Sam3DAdapter, VGGTAdapter, required
-from physics import Physics
+from physics import Physics, component_schema
 from pipeline import Pipeline
 
 
@@ -45,6 +45,7 @@ def build():
             required("OPENAI_API_KEY"),
             required("OPENAI_MODEL"),
             float(required("LLM_TIMEOUT_SECONDS")),
+            component_schema(required("CLIENT_CONTRACT")),
         ),
         required("MODEL_REVISION"),
         int(required("MAX_FRAMES")),

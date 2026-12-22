@@ -18,11 +18,13 @@ def test_budget_fails_once_with_stage_and_restores_previous_limit():
     cuda.memory_allocated.return_value = 0
     cuda.max_memory_allocated.return_value = 14 * _MIB
     cuda.get_per_process_memory_fraction.return_value = 0.75
-    with pytest.raises(
-        RuntimeError, match="mesh: budget=16 MiB, available=5 MiB, peak=14 MiB"
-    ) as err:
-        with _budget(cuda, 16, lambda: "mesh"):
-            raise AllocationError("unable to allocate")
+    with (
+        pytest.raises(
+            RuntimeError, match="mesh: budget=16 MiB, available=5 MiB, peak=14 MiB"
+        ) as err,
+        _budget(cuda, 16, lambda: "mesh"),
+    ):
+        raise AllocationError("unable to allocate")
     assert isinstance(err.value.__cause__, AllocationError)
     assert [c.args for c in cuda.set_per_process_memory_fraction.call_args_list] == [
         (0.5,),
@@ -34,9 +36,11 @@ def test_budget_fails_once_with_stage_and_restores_previous_limit():
 def test_invalid_budget_does_not_change_allocator(budget):
     cuda = Mock()
     cuda.mem_get_info.return_value = (30 * _MIB, 32 * _MIB)
-    with pytest.raises(ValueError, match="OBJECT_VRAM_MIB"):
-        with _budget(cuda, budget, lambda: "init"):
-            pytest.fail("Invalid limit accepted")
+    with (
+        pytest.raises(ValueError, match="OBJECT_VRAM_MIB"),
+        _budget(cuda, budget, lambda: "init"),
+    ):
+        pytest.fail("Invalid limit accepted")
     cuda.set_per_process_memory_fraction.assert_not_called()
 
 

@@ -161,13 +161,13 @@ def _ground(low, high, height):
     thickness = height * 0.025
     middle = (low + high) / 2
     size = high - low
-    fixed = {"body_type": "fixed", "mass_kg": 0, "friction": 0.7, "restitution": 0}
+    fixed = {"rigid_body": {"body_type": "fixed"}}
     floor = np.array([middle[0], -thickness / 2, middle[1]])
     floor_size = np.array([size[0], thickness, size[1]])
     return _body("shell-floor", "Ground", floor, floor_size, "#b89979", fixed)
 
 
-def assemble(views, instances, write, physics) -> dict:
+def assemble(views, instances, write, physics, units="relative") -> dict:
     """Write local meshes and return an open scene with a clear spawn near camera one."""
     if not views:
         raise ValueError("At least one view is required")
@@ -198,7 +198,21 @@ def assemble(views, instances, write, physics) -> dict:
         half = size[[0, 2]] / 2
         low, high = np.minimum(low, corner - half), np.maximum(high, corner + half)
         occupied.append((corner, half))
-        body = _body(key, label, center, size, "#dad4c8", physics(label, size.tolist()))
+        body = _body(
+            key,
+            label,
+            center,
+            size,
+            "#dad4c8",
+            physics(label, size.tolist(), units=units),
+        )
+        if (
+            units == "m"
+            and mesh.is_volume
+            and np.isfinite(mesh.volume)
+            and mesh.volume > 0
+        ):
+            body["volume_m3"] = float(mesh.volume)
         body["asset"] = f"{key}.glb"
         write(body["asset"], mesh.export(file_type="glb"))
         objects.append(body)
@@ -215,8 +229,8 @@ def assemble(views, instances, write, physics) -> dict:
     distance = np.linalg.norm(candidates - cameras[0, [0, 2]], axis=1)
     spawn = np.insert(candidates[distance.argmin()], 1, 0)
     return {
-        "version": 1,
-        "units": "relative",
+        "version": 2,
+        "units": units,
         "spawn": spawn.tolist(),
         "objects": [_ground(low, high, height), *objects],
     }

@@ -1,10 +1,11 @@
+import os
+
 import numpy as np
 import pytest
-from pydantic import ValidationError
 
 from assembly import assemble
 from models import _pad, _unproject
-from physics import Properties
+from physics import component_schema, validate_components
 
 
 def test_camera_calibration_survives_padding():
@@ -25,8 +26,11 @@ def test_camera_calibration_survives_padding():
 @pytest.mark.parametrize("mass", [-1, 0, float("nan")])
 def test_invalid_dynamic_mass(mass):
     """Reject nonpositive and invalid masses before physics simulation."""
-    with pytest.raises(ValidationError):
-        Properties(body_type="dynamic", mass_kg=mass, friction=0.3, restitution=0.1)
+    with pytest.raises(ValueError):
+        validate_components(
+            {"rigid_body": {"body_type": "dynamic", "mass_kg": mass}},
+            component_schema(os.environ["CLIENT_CONTRACT"]),
+        )
 
 
 @pytest.mark.parametrize("scale", [0.01, 1, 100])
@@ -37,7 +41,7 @@ def test_open_scene(scale):
     scene = assemble([(points, points, np.eye(4))], [], None, None)
     (ground,) = scene["objects"]
     assert ground["id"] == "shell-floor"
-    assert ground["physics"]["body_type"] == "fixed"
+    assert ground["physics"]["rigid_body"]["body_type"] == "fixed"
     offset = np.subtract(scene["spawn"], ground["position"])
     half = np.array(ground["size"]) / 2
     assert offset[1] == pytest.approx(half[1])
@@ -49,3 +53,20 @@ def test_mismatched_camera_grid():
     """A broadcastable camera grid must not select unrelated world points."""
     with pytest.raises(ValueError, match="grid"):
         assemble([(np.ones((3, 4, 3)), np.ones((1, 4, 3)), np.eye(4))], [], None, None)
+
+
+def test_component_extension():
+    schema = component_schema(os.environ["CLIENT_CONTRACT"])
+    schema["properties"]["test_only"] = {
+        "type": "object",
+        "properties": {"value": {"type": "number"}},
+    }
+    for data in [
+        {},
+        {"contact": {"friction": 0}},
+        {"test_only": {"value": 2}},
+        {"other": {"a": 1}},
+    ]:
+        assert validate_components(data, schema) == data
+    with pytest.raises(ValueError, match="test_only.value"):
+        validate_components({"test_only": {"value": "bad"}}, schema)
