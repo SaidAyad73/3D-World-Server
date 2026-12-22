@@ -2,7 +2,7 @@
 
 The GPU worker runs one stage at a time. It releases cached model weights when changing stages. Geometry and segmentation can be installed independently with compatible PyTorch and torchvision followed by `python -m pip install --no-build-isolation -r deploy/models.txt`.
 
-For the full pipeline, follow the [SAM 3D Objects prerequisites](https://github.com/facebookresearch/sam-3d-objects/blob/f91db411c50efee93d8db7aeb323885650f6f722/doc/setup.md). Meta specifies Linux x86-64 and an NVIDIA GPU with at least 32 GB of VRAM. Budget additional memory and time for texture baking. A 16 GB T4 falls short. Request access to [SAM 3D Objects](https://huggingface.co/facebook/sam-3d-objects) separately from SAM 3 segmentation. Check the upstream code and weight licenses for your use.
+For the full pipeline, follow the [SAM 3D Objects prerequisites](https://github.com/facebookresearch/sam-3d-objects/blob/f91db411c50efee93d8db7aeb323885650f6f722/doc/setup.md). Meta specifies Linux x86-64 and an NVIDIA GPU with at least 32 GB of VRAM. Budget additional memory and time for texture baking. The T4 and L4 fall below this requirement. Request access to [SAM 3D Objects](https://huggingface.co/facebook/sam-3d-objects) separately from SAM 3 segmentation. Check the upstream code and weight licenses for your use.
 
 ## Full installation
 
@@ -36,5 +36,7 @@ export CUDA_HOME="$CONDA_PREFIX"
 ```
 
 The [VGGT](https://github.com/facebookresearch/vggt) adapter resamples depth onto the original pixel grid and unprojects it into OpenCV camera and shared world coordinates. The [SAM 3 tracker](https://huggingface.co/docs/transformers/model_doc/sam3_tracker) receives a square grid of positive clicks for automatic proposals. Each click yields the best predicted mask. The adapter filters low scores and removes overlapping duplicates. Larger grids increase memory use quadratically. User clicks, boxes and prior masks bypass automatic filtering. Replace the segmentation factory in `main.py` for another family. The object adapter converts XYZ into PyTorch3D coordinates and returns a textured camera-space GLB with its learned pose applied. Apply the camera-to-world transform once during assembly.
+
+The L4 validation exercised the VGGT and SAM 3 adapters with Python 3.13, PyTorch 2.14.1+cu130 and Transformers 5.24.1. The runtime supplied NumPy and VGGT was installed without its pinned dependencies. This run does not certify the combined SAM 3D environment above.
 
 If the active environment changes, restart the worker. Installations, gated downloads, GPU inference and memory consumption require verification on the target host.
