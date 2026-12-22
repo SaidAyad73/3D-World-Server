@@ -1,5 +1,6 @@
 """Run a single reconstruction in an isolated Python environment."""
 
+import logging
 import os
 import subprocess
 import sys
@@ -33,7 +34,13 @@ def external_objects(device, config, budget_mib, python):
                 str(budget_mib),
             ]
             env = os.environ.copy()
-            for key in ("PYTHONHOME", "PYTHONPATH", "OPENAI_API_KEY", "SESSION_TOKEN", "HF_TOKEN"):
+            for key in (
+                "PYTHONHOME",
+                "PYTHONPATH",
+                "OPENAI_API_KEY",
+                "SESSION_TOKEN",
+                "HF_TOKEN",
+            ):
                 env.pop(key, None)
             env["PATH"] = str(executable.parent) + os.pathsep + env["PATH"]
             env["PYTHONNOUSERSITE"] = "1"
@@ -73,4 +80,7 @@ def main(folder, device, config, budget_mib):
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
     main(*sys.argv[1:])
