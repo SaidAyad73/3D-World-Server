@@ -36,6 +36,9 @@ pip_install 'numpy<2' astor==0.8.1 easydict==1.13 einops-exts==0.0.4 \
 # Compile the pinned gsplat extension during setup so inference can use its cache.
 BUILD_NO_CUDA=1 pip_install --no-build-isolation "$(grep '^gsplat @ ' requirements.inference.txt)"
 python -c 'import torch; from gsplat.cuda._backend import _C; assert _C is not None'
+# The texture baker uses utils3d, whose CUDA rasterizer imports nvdiffrast.
+pip_install --no-build-isolation 'git+https://github.com/NVlabs/nvdiffrast.git@v0.3.3'
+python -c 'import torch; from nvdiffrast.torch import RasterizeCudaContext; RasterizeCudaContext()'
 # The upstream metapackage also requests training, notebook and demo packages.
 # Install just the inference imports above and MoGe's pinned geometry helper.
 pip_install --no-deps 'git+https://github.com/EasternJournalist/utils3d.git@3913c65d81e05e47b9f367250cf8c0f7462a0900' \
