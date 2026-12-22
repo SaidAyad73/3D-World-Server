@@ -1,5 +1,5 @@
 import json
-import os
+import math
 from typing import Literal
 
 import httpx
@@ -21,11 +21,13 @@ class Properties(BaseModel):
 
 
 class Physics:
-    def __init__(self):
-        self.base = os.environ["OPENAI_BASE_URL"].rstrip("/")
-        self.key = os.environ["OPENAI_API_KEY"]
-        self.model = os.environ["OPENAI_MODEL"]
-        self.timeout = float(os.environ["LLM_TIMEOUT_SECONDS"])
+    """Request validated physical properties from an OpenAI-compatible API."""
+
+    def __init__(self, base, key, model, timeout):
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("LLM timeout must be finite and positive")
+        self.base = base.rstrip("/")
+        self.key, self.model, self.timeout = key, model, timeout
 
     def __call__(self, label, size, units="relative", material="unknown"):
         prompt = (

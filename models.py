@@ -15,28 +15,109 @@ def required(name):
     return value
 
 
-def _geometry_model(device):
+def _geometry_model(device, checkpoint):
     from vggt.models.vggt import VGGT
 
-    return VGGT.from_pretrained(required("GEOMETRY_MODEL")).eval().to(device)
+    return VGGT.from_pretrained(checkpoint).eval().to(device)
 
 
-def _segmenter(device):
-    from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
-    from sam2.build_sam import build_sam2_hf
+def grid_points(height, width, side):
+    """Sample positive clicks at cell centers in source pixels."""
+    y, x = np.indices((side, side))
+    return [
+        [[(i + 0.5) * width / side, (j + 0.5) * height / side]]
+        for i, j in zip(x.flat, y.flat)
+    ]
 
-    model = build_sam2_hf(required("SEGMENTATION_MODEL"), device=device)
-    return SAM2AutomaticMaskGenerator(model)
+
+def proposals(masks, scores, confidence, overlap):
+    """Keep distinct nonempty regions, preferring higher predicted IoU."""
+    kept = []
+    for index in np.argsort(-scores):
+        mask = masks[index]
+        if scores[index] < confidence or not mask.any():
+            continue
+        if all((mask & other).sum() < overlap * (mask | other).sum() for other in kept):
+            kept.append(mask)
+    return kept
 
 
-def _object_pipeline(device):
+class Sam3:
+    """Prompt the SAM 3 tracker on a grid or with user corrections."""
+
+    def __init__(self, device, checkpoint, side, confidence, overlap):
+        from transformers import Sam3TrackerModel, Sam3TrackerProcessor
+
+        self.processor = Sam3TrackerProcessor.from_pretrained(checkpoint)
+        self.model = Sam3TrackerModel.from_pretrained(checkpoint).eval().to(device)
+        self.side, self.confidence, self.overlap = side, confidence, overlap
+
+    def __call__(self, image, points, box, prior):
+        """Decode prompts and return boolean masks on the original grid."""
+        import torch
+
+        shape = image.shape[:2]
+        auto = not points and box is None and prior is None
+        prompts = {}
+        if auto:
+            prompts["input_points"] = [grid_points(*shape, self.side)]
+            prompts["input_labels"] = [[[1]] * self.side**2]
+        elif points:
+            prompts["input_points"] = [[[p[:2] for p in points]]]
+            prompts["input_labels"] = [[[int(p[2]) for p in points]]]
+        if box is not None:
+            prompts["input_boxes"] = [[list(box)]]
+        with torch.inference_mode():
+            inputs = self.processor(
+                images=Image.fromarray(image), return_tensors="pt", **prompts
+            )
+            inputs.pop("original_sizes")
+            inputs = inputs.to(self.model.device)
+            if prior is not None:
+                if prior.shape != shape:
+                    raise ValueError("Prior mask grid mismatch")
+                inputs["input_masks"] = (
+                    torch.as_tensor(prior, device=self.model.device).float()[None, None]
+                    * 2
+                    - 1
+                )
+            result = self.model(
+                **inputs,
+                multimask_output=auto
+                or (len(points) == 1 and box is None and prior is None),
+            )
+            scores, best = result.iou_scores[0].max(dim=-1)
+            logits = result.pred_masks[
+                0, torch.arange(len(best), device=best.device), best
+            ]
+            if not torch.isfinite(scores).all() or not torch.isfinite(logits).all():
+                raise RuntimeError("Non-finite mask prediction")
+            masks = [
+                (
+                    torch.nn.functional.interpolate(
+                        m[None, None], size=shape, mode="bilinear", align_corners=False
+                    )[0, 0]
+                    > 0
+                )
+                .cpu()
+                .numpy()
+                for m in logits
+            ]
+            return (
+                proposals(masks, scores.cpu().numpy(), self.confidence, self.overlap)
+                if auto
+                else masks
+            )
+
+
+def _object_pipeline(device, config):
     import torch
 
     if device != "cuda" or not torch.cuda.is_available():
         raise RuntimeError(
             "Object reconstruction requires MODEL_DEVICE=cuda and an NVIDIA GPU"
         )
-    config_path = Path(required("OBJECT_MODEL_CONFIG")).resolve(strict=True)
+    config_path = Path(config).resolve(strict=True)
     from hydra.utils import instantiate
     from omegaconf import OmegaConf
 
@@ -88,7 +169,13 @@ def _unproject(image, crop, depth, intrinsic, extrinsic):
 class Models:
     """Keep only the current stage's model resident. Call from one worker."""
 
-    def __init__(self):
+    def __init__(self, device, geometry, segmenter, objects):
+        self.device = device
+        self.geometry_loader, self.segment_loader, self.object_loader = (
+            geometry,
+            segmenter,
+            objects,
+        )
         self._loader = None
         self._model = None
 
@@ -104,7 +191,7 @@ class Models:
     def _use(self, loader):
         if loader is not self._loader:
             self.release()
-            self._model = loader(required("MODEL_DEVICE"))
+            self._model = loader(self.device)
             self._loader = loader
         return self._model
 
@@ -112,7 +199,7 @@ class Models:
         import torch
         from vggt.utils.pose_enc import pose_encoding_to_extri_intri
 
-        model = self._use(_geometry_model)
+        model = self._use(self.geometry_loader)
         # VGGT's native grid spans 37 patches of 14 pixels.
         frames, crops = zip(*(_pad(image, 518) for image in images))
         batch = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2)
@@ -139,39 +226,8 @@ class Models:
         ]
 
     def segment(self, image, points, box, prior):
-        import torch
-
-        generator = self._use(_segmenter)
-        with torch.inference_mode():
-            if not points and box is None and prior is None:
-                return [entry["segmentation"] for entry in generator.generate(image)]
-            predictor = generator.predictor
-            mask_input = None
-            if prior is not None:
-                if prior.shape != image.shape[:2]:
-                    raise ValueError(
-                        "Prior mask and image must have the same pixel grid"
-                    )
-                # The decoder consumes low-resolution logits, not a full-size binary mask.
-                logits = np.where(prior, 1, -1).astype(np.float32)
-                shape = predictor.model.sam_prompt_encoder.mask_input_size
-                mask_input = np.asarray(
-                    Image.fromarray(logits).resize(
-                        tuple(reversed(shape)), Image.Resampling.BILINEAR
-                    )
-                )[None].copy()
-            predictor.set_image(image)
-            try:
-                masks, scores, _ = predictor.predict(
-                    point_coords=np.asarray(points)[:, :2] if points else None,
-                    point_labels=np.asarray(points)[:, 2] if points else None,
-                    box=np.asarray(box) if box is not None else None,
-                    mask_input=mask_input,
-                    multimask_output=prior is None and box is None and len(points) == 1,
-                )
-                return [masks[scores.argmax()].astype(bool)]
-            finally:
-                predictor.reset_predictor()
+        """Run the injected segmentation adapter on source pixels."""
+        return self._use(self.segment_loader)(image, points, box, prior)
 
     def object(self, image, mask, camera_xyz):
         """Return a textured GLB with the predicted pose baked into OpenCV camera space."""
@@ -185,7 +241,7 @@ class Models:
             raise ValueError(
                 "Object reconstruction needs aligned RGB, XYZ and a nonempty mask"
             )
-        pipeline = self._use(_object_pipeline)
+        pipeline = self._use(self.object_loader)
         from sam3d_objects.utils.visualization import SceneVisualizer
 
         # External point maps must already be in PyTorch3D conventions (left, up, forward).

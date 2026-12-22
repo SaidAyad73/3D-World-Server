@@ -1,5 +1,5 @@
 vggt @ git+https://github.com/facebookresearch/vggt.git@a288dd0f14786c93483e45524328726ab7b1b4ce
-SAM-2 @ git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4
+transformers==5.4.0
 opencv-python<4.12
-huggingface-hub[cli]<1
+huggingface-hub>=1.5,<2
 iopath

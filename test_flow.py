@@ -129,3 +129,33 @@ def test_scene(tmp_path, kind):
         assert (
             c.get("/jobs/" + job["id"] + "/artifacts/source.video").status_code == 404
         )
+
+
+def test_prompt_grid_and_duplicate_filter():
+    from models import grid_points, proposals
+
+    assert grid_points(4, 8, 2) == [[[2, 1]], [[6, 1]], [[2, 3]], [[6, 3]]]
+    mask = np.eye(3, dtype=bool)
+    result = proposals(
+        [mask, mask.copy(), ~mask, mask & False],
+        np.array([0.8, 0.9, 0.2, 0.95]),
+        0.5,
+        0.8,
+    )
+    assert len(result) == 1
+    np.testing.assert_array_equal(result[0], mask)
+
+
+def test_injected_segmenter():
+    from models import Models
+
+    calls = []
+
+    def load(device):
+        calls.append(device)
+        return Fixture().segment
+
+    models = Models("test-device", None, load, None)
+    for _ in range(2):
+        assert models.segment(np.zeros((64, 64, 3)), [], None, None)[0].any()
+    assert calls == ["test-device"]

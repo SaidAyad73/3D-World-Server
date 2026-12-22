@@ -1,30 +1,45 @@
+from functools import partial
+
 import uvicorn
 from dotenv import load_dotenv
 
 from api import create_app
-from models import Models, required
+from models import Models, Sam3, _geometry_model, _object_pipeline, required
 from physics import Physics
 from pipeline import Pipeline
 
 
 def build():
+    """Bind configuration to the selected inference and physics providers."""
     load_dotenv()
-    for name in (
-        "GEOMETRY_MODEL",
-        "SEGMENTATION_MODEL",
-        "OBJECT_MODEL_CONFIG",
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
-        "OPENAI_MODEL",
-        "MODEL_DEVICE",
-    ):
-        required(name)
+    side = int(required("MASK_GRID_SIDE"))
+    confidence = float(required("MASK_MIN_SCORE"))
+    overlap = float(required("MASK_DUPLICATE_IOU"))
+    if side < 1 or not 0 <= confidence <= 1 or not 0 < overlap <= 1:
+        raise ValueError("Set a positive grid size, score in [0,1] and IoU in (0,1]")
+    models = Models(
+        required("MODEL_DEVICE"),
+        partial(_geometry_model, checkpoint=required("GEOMETRY_MODEL")),
+        partial(
+            Sam3,
+            checkpoint=required("SEGMENTATION_MODEL"),
+            side=side,
+            confidence=confidence,
+            overlap=overlap,
+        ),
+        partial(_object_pipeline, config=required("OBJECT_MODEL_CONFIG")),
+    )
     if int(required("MAX_FRAMES")) < 1:
         raise ValueError("MAX_FRAMES must be positive")
     pipeline = Pipeline(
         required("DATA_DIR"),
-        Models(),
-        Physics(),
+        models,
+        Physics(
+            required("OPENAI_BASE_URL"),
+            required("OPENAI_API_KEY"),
+            required("OPENAI_MODEL"),
+            float(required("LLM_TIMEOUT_SECONDS")),
+        ),
         required("MODEL_REVISION"),
         int(required("MAX_FRAMES")),
     )

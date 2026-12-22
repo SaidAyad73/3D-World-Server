@@ -26,12 +26,15 @@ Export these in the activated environment before starting the server. These exam
 ```bash
 export MODEL_DEVICE=cuda
 export GEOMETRY_MODEL=facebook/VGGT-1B
-export SEGMENTATION_MODEL=facebook/sam2-hiera-large
+export SEGMENTATION_MODEL=facebook/sam3
+export MASK_GRID_SIDE=5
+export MASK_MIN_SCORE=0.65
+export MASK_DUPLICATE_IOU=0.8
 export OBJECT_MODEL_CONFIG="$OBJECT_MODEL_DIR/checkpoints/pipeline.yaml"
 export LIDRA_SKIP_INIT=true
 export CUDA_HOME="$CONDA_PREFIX"
 ```
 
-The [VGGT](https://github.com/facebookresearch/vggt) adapter resamples depth onto the original pixel grid and unprojects it into OpenCV camera and shared world coordinates. [SAM 2](https://github.com/facebookresearch/sam2) uses the upstream Hub ID registry. A custom segmentation checkpoint outside that registry needs a matching builder in `_segmenter`. Replace only that adapter for a new model family. The object adapter converts XYZ into PyTorch3D coordinates and returns a textured camera-space GLB with its learned pose applied. Apply the camera-to-world transform once during assembly.
+The [VGGT](https://github.com/facebookresearch/vggt) adapter resamples depth onto the original pixel grid and unprojects it into OpenCV camera and shared world coordinates. The [SAM 3 tracker](https://huggingface.co/docs/transformers/model_doc/sam3_tracker) receives a square grid of positive clicks for automatic proposals. Each click yields the best predicted mask. The adapter filters low scores and removes overlapping duplicates. Larger grids increase memory use quadratically. User clicks, boxes and prior masks bypass automatic filtering. Replace the segmentation factory in `main.py` for another family. The object adapter converts XYZ into PyTorch3D coordinates and returns a textured camera-space GLB with its learned pose applied. Apply the camera-to-world transform once during assembly.
 
 If the active environment changes, restart the worker. Installations, gated downloads, GPU inference and memory consumption require verification on the target host.
