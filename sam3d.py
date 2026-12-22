@@ -134,7 +134,26 @@ def _load(config_path, torch):
         def postprocess_slat_output(self, *args, **kwargs):
             """Attribute postprocessing memory separately from decoder weights."""
             self.stage = "mesh postprocessing and texture baking"
-            return super().postprocess_slat_output(*args, **kwargs)
+            # The pinned helper defaults to an unbundled Inria rasterizer.
+            # Select the installed gsplat backend only for this serial bake.
+            from sam3d_objects.model.backbone.tdfy_dit.utils import render_utils
+
+            render_frames = render_utils.render_frames
+
+            def render_with_gsplat(sample, extrinsics, intrinsics, options, **settings):
+                return render_frames(
+                    sample,
+                    extrinsics,
+                    intrinsics,
+                    {**options, "backend": "gsplat"},
+                    **settings,
+                )
+
+            render_utils.render_frames = render_with_gsplat
+            try:
+                return super().postprocess_slat_output(*args, **kwargs)
+            finally:
+                render_utils.render_frames = render_frames
 
     config = OmegaConf.load(config_path)
     # This adapter always supplies aligned XYZ and never invokes a depth model.
