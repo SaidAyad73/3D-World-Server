@@ -206,13 +206,16 @@ def assemble(views, instances, write, physics, units="relative") -> dict:
             "#dad4c8",
             physics(label, size.tolist(), units=units),
         )
-        if (
-            units == "m"
-            and mesh.is_volume
-            and np.isfinite(mesh.volume)
-            and mesh.volume > 0
-        ):
-            body["volume_m3"] = float(mesh.volume)
+        if units == "m":
+            solid = mesh.to_geometry()
+            if (
+                isinstance(solid, trimesh.Trimesh)
+                and solid.is_volume
+                and len(solid.split(only_watertight=False)) == 1
+                and np.isfinite(solid.volume)
+                and solid.volume > 0
+            ):
+                body["volume_m3"] = float(solid.volume)
         body["asset"] = f"{key}.glb"
         write(body["asset"], mesh.export(file_type="glb"))
         objects.append(body)

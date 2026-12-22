@@ -18,7 +18,9 @@ from pipeline import Pipeline
 
 
 class Fixture:
-    stages: ClassVar = {"objects": Capabilities(("image", "mask", "camera_xyz"), (), ("glb",), 1)}
+    stages: ClassVar = {
+        "objects": Capabilities(("image", "mask", "camera_xyz"), (), ("glb",), 1)
+    }
 
     def describe(self):
         return {}
@@ -260,3 +262,38 @@ def test_optional_generation_and_reuse(tmp_path):
     xyz = io.BytesIO()
     np.save(xyz, np.ones((64, 64, 3)))
     core.object(job, ref, np.ones((64, 64), bool), xyz.getvalue())
+
+
+def test_calibrated_volume(tmp_path):
+    from assembly import assemble
+
+    data = Fixture()
+    image = np.zeros((64, 64, 3), np.uint8)
+    mask = data.segment(image, [], None, None)[0]
+    views = [data.geometry([image])[0][:3]]
+    instances = [("prop", "test", 0, mask, data.object(image, mask, None))]
+
+    def save(name, raw):
+        (tmp_path / name).write_bytes(raw)
+
+    assert "volume_m3" not in assemble(views, instances, save, physics)["objects"][1]
+    assert assemble(views, instances, save, physics, "m")["objects"][1]["volume_m3"] > 0
+
+
+def test_missing_required_and_unsupported_prompts():
+    from models import Models, Sam3, Sam3DAdapter
+
+    adapter = Sam3DAdapter.__new__(Sam3DAdapter)
+    with pytest.raises(ValueError, match="Missing required input: mask"):
+        adapter(np.zeros((3, 4, 3)))
+
+    class Boxes(Sam3):
+        capabilities = Capabilities(("image",), ("box",), ("masks",))
+
+        def __init__(self, device):
+            pytest.fail("Do not load a model for an unsupported request")
+
+    with pytest.raises(ValueError, match="Unsupported input: points"):
+        Models("cpu", None, Boxes, None).segment(
+            np.ones((3, 4, 3)), [[1, 1, 1]], None, None
+        )
