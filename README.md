@@ -1,4 +1,4 @@
-# Room reconstruction server
+# Scene reconstruction server
 
 Implements the [client-owned OpenAPI contract](https://github.com/SaidAyad73/3D-World-Client/blob/main/openapi.yaml). A single worker executes GPU stages sequentially. The browser runs gameplay after downloading a scene.
 
@@ -24,6 +24,6 @@ POST /geometry, /segmentations, /objects and /physics-estimates run separately. 
 
 ## Limitations
 
-The room shell is a rectangular estimate from visible points. Unseen surfaces are inferred. Camera scale is relative. Dynamic bodies use simple box colliders. SAM 2 proposes regions without names, so label objects during review for better physics estimates. Single-view placements cannot be checked from another angle.
+A flat support surface spans the observed footprint, cameras and objects, with a margin for movement. Its elevation comes from the lower percentile of visible points. This gameplay approximation can misplace the ground when terrain slopes or is hidden. The server adds no enclosing walls. Camera scale is relative. Dynamic bodies use simple box colliders. SAM 2 proposes regions without names, so label objects during review for better physics estimates. Single-view placements cannot be checked from another angle.
 
 See [code_structure.md](code_structure.md) for code ownership.

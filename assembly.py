@@ -9,7 +9,10 @@ from scipy.spatial import cKDTree
 
 
 def _points(view, mask=None):
+    """Select finite, visible world points on the source image grid."""
     world, camera, _ = view
+    if world.ndim != 3 or world.shape[-1] != 3 or camera.shape != world.shape:
+        raise ValueError("World and camera maps must share an H x W x 3 grid")
     valid = (
         np.isfinite(world).all(-1) & np.isfinite(camera).all(-1) & (camera[..., 2] > 0)
     )
@@ -21,11 +24,12 @@ def _points(view, mask=None):
 
 
 def _sample(points, count):
-    # Keep deterministic samples independent of scene scale.
+    """Select at most count points deterministically, independent of scene scale."""
     return points[:: max(1, (len(points) + count - 1) // count)]
 
 
 def _span(points):
+    """Measure the bounding diagonal after trimming depth outliers."""
     lo, hi = np.percentile(points, [2, 98], axis=0)
     return np.linalg.norm(hi - lo)
 
@@ -75,7 +79,7 @@ def associate(views, masks) -> list[list[tuple[int, int]]]:
 
 
 def _basis(views):
-    """Level the room with horizontal surfaces visible to upright cameras."""
+    """Level the scene with horizontal surfaces visible to upright cameras."""
     up = -np.mean([pose[:3, 1] for _, _, pose in views], axis=0)
     if not np.isfinite(up).all() or np.linalg.norm(up) < 1e-6:
         raise ValueError("Camera poses do not define a consistent up direction")
@@ -107,6 +111,7 @@ def _basis(views):
 
 
 def _place(view, mask, glb, basis, key):
+    """Fit a camera-space mesh to its observed surface and return local geometry."""
     points = _sample(_points(view, mask), 4096) @ basis.T
     if len(points) < 3 or _span(points) <= 0:
         raise ValueError(f"{key}: insufficient depth under the selected mask")
@@ -139,6 +144,7 @@ def _place(view, mask, glb, basis, key):
 
 
 def _body(key, label, center, size, color, physics):
+    """Describe an axis-aligned collider and its visual properties."""
     return {
         "id": key,
         "label": label,
@@ -150,38 +156,26 @@ def _body(key, label, center, size, color, physics):
     }
 
 
-def _shell(low, high, height):
-    """Approximate unobserved boundaries by enclosing the visible footprint."""
+def _ground(low, high, height):
+    """Provide a flat support for gameplay without inferring unseen boundaries."""
     thickness = height * 0.025
     middle = (low + high) / 2
     size = high - low
     fixed = {"body_type": "fixed", "mass_kg": 0, "friction": 0.7, "restitution": 0}
     floor = np.array([middle[0], -thickness / 2, middle[1]])
     floor_size = np.array([size[0], thickness, size[1]])
-    yield _body("shell-floor", "Floor", floor, floor_size, "#b89979", fixed)
-    for i in range(4):
-        axis = i % 2
-        edge = middle.copy()
-        edge[axis] += (-1 if i < 2 else 1) * (size[axis] + thickness) / 2
-        wall = size.copy()
-        wall[axis] = thickness
-        yield _body(
-            f"shell-wall-{i}",
-            "Wall",
-            np.insert(edge, 1, height / 2),
-            np.insert(wall, 1, height),
-            "#dddcd4",
-            fixed,
-        )
+    return _body("shell-floor", "Ground", floor, floor_size, "#b89979", fixed)
 
 
 def assemble(views, instances, write, physics) -> dict:
+    """Write local meshes and return an open scene with a clear spawn near camera one."""
     if not views:
         raise ValueError("At least one view is required")
+    samples = [_sample(_points(view), 16384) for view in views]
     basis = _basis(views)
-    points = np.concatenate([_sample(_points(view), 16384) for view in views]) @ basis.T
+    points = np.concatenate(samples) @ basis.T
     if len(points) < 3 or _span(points) <= 0:
-        raise ValueError("Cannot estimate a room from the available depth")
+        raise ValueError("Cannot estimate scene bounds from the available depth")
     cameras = np.stack([pose[:3, 3] for _, _, pose in views]) @ basis.T
     if not np.isfinite(cameras).all():
         raise ValueError("Invalid camera positions")
@@ -224,5 +218,5 @@ def assemble(views, instances, write, physics) -> dict:
         "version": 1,
         "units": "relative",
         "spawn": spawn.tolist(),
-        "objects": [*_shell(low, high, height), *objects],
+        "objects": [_ground(low, high, height), *objects],
     }
