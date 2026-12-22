@@ -15,18 +15,21 @@ from pipeline import Pipeline, rgb
 
 
 def create_app(core: Pipeline, token: str, origin: str, limit: int):
+    """Bind the REST API to a single serial inference worker."""
     if not token or not origin or limit <= 0:
         raise ValueError("Set session token, client origin and upload limit")
     pool = ThreadPoolExecutor(max_workers=1)
 
     @asynccontextmanager
     async def lifespan(app):
+        """Close the worker after serving requests."""
         yield
         pool.shutdown()
 
     app = FastAPI(lifespan=lifespan)
 
     def error(status, message):
+        """Build the common request error envelope."""
         return JSONResponse(
             {"stage": "request", "code": str(status), "message": str(message)},
             status_code=status,
@@ -34,6 +37,7 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
 
     @app.middleware("http")
     async def auth(request: Request, call_next):
+        """Enforce authorization and the configured upload size."""
         if not secrets.compare_digest(
             request.headers.get("authorization", ""), "Bearer " + token
         ):
@@ -54,20 +58,25 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
 
     @app.exception_handler(HTTPError)
     async def http_error(request, exc):
+        """Map HTTP failures to the common error envelope."""
         return error(exc.status_code, exc.detail)
 
     @app.exception_handler(RequestValidationError)
     async def validation(request, exc):
+        """Report request schema errors."""
         return error(422, str(exc))
 
     @app.exception_handler(ValueError)
     async def invalid(request, exc):
+        """Report invalid values supplied by the client."""
         return error(422, str(exc))
 
     def submit(job, stage, action, *args):
+        """Queue an operation and expose failures through job state."""
         job.info.update(stage=stage, status="queued")
 
         def run():
+            """Run the selected stage and record any failure."""
             job.info["status"] = "building"
             try:
                 action(job, *args)
@@ -93,22 +102,26 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
         return job.info.copy()
 
     def lookup(key):
+        """Resolve a job or return an HTTP error."""
         if key not in core.jobs:
             raise HTTPException(404, "Unknown or expired job")
         return core.jobs[key]
 
     @app.get("/health")
     def health():
+        """Report protocol compatibility."""
         return {"version": "1.0.0"}
 
     @app.get("/jobs/{id}")
     @app.get("/scenes/{id}")
     def status(id: str):
+        """Read a snapshot of job state."""
         return lookup(id).info.copy()
 
     @app.get("/jobs/{id}/artifacts/{name}")
     @app.get("/scenes/{id}/assets/{name}")
     def artifact(id: str, name: str):
+        """Serve a published job artifact."""
         job = lookup(id)
         if name not in job.assets:
             raise HTTPException(404, "Unknown artifact")
@@ -118,12 +131,14 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
 
     @app.get("/scenes/{id}/manifest")
     def scene(id: str):
+        """Serve a completed scene manifest."""
         j = lookup(id)
         if j.info["status"] != "ready" or j.scene is None:
             raise HTTPException(409, "Scene unavailable")
         return j.scene
 
     async def prepare(images, video, full):
+        """Stage uploads for the worker."""
         if bool(images) == bool(video):
             raise ValueError("Choose images or one video")
         if images and len(images) > core.max_frames:
@@ -148,14 +163,17 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
     async def build(
         images: list[UploadFile] | None = None, video: UploadFile | None = None
     ):
+        """Start an interactive scene reconstruction."""
         return await prepare(images, video, True)
 
     @app.post("/geometry", status_code=202)
     async def geometry(images: list[UploadFile]):
+        """Queue geometry without segmentation."""
         return await prepare(images, None, False)
 
     @app.put("/scenes/{id}/selection", status_code=202)
     async def confirm(id: str, selection: Selection):
+        """Check selection ownership before scheduling mesh generation."""
         j = lookup(id)
         if j.info["status"] != "awaiting_selection":
             raise HTTPException(409, "Not awaiting selection")
@@ -169,6 +187,7 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
         return submit(j, "objects", core.finish, selection)
 
     async def source(j, image, frame):
+        """Resolve exactly one uploaded image or existing frame."""
         if bool(image) == bool(frame):
             raise ValueError("Provide image or frame reference")
         if image:
@@ -184,6 +203,7 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
         box: str = Form("null"),
         prior: str = Form(""),
     ):
+        """Queue automatic or prompted segmentation."""
         j = core.new()
         return submit(
             j,
@@ -204,6 +224,7 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
         points: UploadFile | None = None,
         points_ref: str = Form(""),
     ):
+        """Submit aligned image, mask and geometry inputs."""
         if bool(mask) == bool(mask_ref) or bool(points) == bool(points_ref):
             raise ValueError("Supply mask and camera XYZ uploads or references")
         j = core.new()
@@ -220,6 +241,7 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
 
     @app.post("/physics-estimates", status_code=202)
     def estimate(data: Estimate):
+        """Queue a physics request independently of reconstruction."""
         return submit(
             core.new(), "physics", lambda j: j.ready(core.physics(**data.model_dump()))
         )

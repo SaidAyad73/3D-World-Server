@@ -159,3 +159,23 @@ def test_injected_segmenter():
     for _ in range(2):
         assert models.segment(np.zeros((64, 64, 3)), [], None, None)[0].any()
     assert calls == ["test-device"]
+
+
+def test_reject_invalid_provider_outputs(tmp_path):
+    core = Pipeline(tmp_path, Fixture(), physics, "test", 2)
+    job = core.new()
+    image = np.zeros((4, 5, 3), dtype=np.uint8)
+    frame = job.save("frame.png", image)
+    with pytest.raises(ValueError, match="Invalid point"):
+        core.segment(job, frame, [None], None, None)
+    with pytest.raises(ValueError, match="Invalid artifact"):
+        core.read_mask("bad", frame)
+    xyz = np.ones_like(image, dtype=float)
+    xyz[1, 1, 2] = np.nan
+    data = io.BytesIO()
+    np.save(data, xyz)
+    with pytest.raises(ValueError, match="positive-depth"):
+        core.object(job, frame, np.ones((4, 5), bool), data.getvalue())
+    core.models.segment = lambda *args: [np.ones((5, 4), bool)]
+    with pytest.raises(ValueError, match="misaligned"):
+        core.segment(job, frame, [], None, None)

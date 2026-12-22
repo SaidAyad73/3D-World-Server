@@ -15,11 +15,13 @@ from contracts import Provider
 
 
 def rgb(data):
+    """Decode an image and apply its EXIF orientation."""
     with Image.open(BytesIO(data)) as frame:
         return np.array(ImageOps.exif_transpose(frame).convert("RGB"))
 
 
 def video_frames(path, limit):
+    """Sample evenly spaced RGB frames and always close the decoder."""
     stream = cv2.VideoCapture(str(path))
     try:
         count = int(stream.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -52,6 +54,7 @@ class Job:
         self.scene = None
 
     def save(self, name, data):
+        """Write a job artifact and return its public reference."""
         path = self.dir / name
         if isinstance(data, bytes):
             path.write_bytes(data)
@@ -63,6 +66,7 @@ class Job:
         return self.id + "/" + name
 
     def mask(self, frame, data):
+        """Persist a nonempty mask with its source frame."""
         if not data.any():
             raise ValueError("Mask is empty")
         ref = self.save(uuid4().hex + ".png", data.astype("uint8") * 255)
@@ -70,6 +74,7 @@ class Job:
         return {"id": uuid4().hex, "frame": frame, "mask": ref, "label": "unknown"}
 
     def ready(self, result):
+        """Publish the completed job result."""
         self.info.update(result=result, status="ready")
 
 
@@ -83,11 +88,13 @@ class Pipeline:
         self.jobs = {}
 
     def new(self):
+        """Register a job under a unique session identifier."""
         j = Job(self.root, self.revision)
         self.jobs[j.id] = j
         return j
 
     def artifact(self, ref):
+        """Resolve only published artifacts of known jobs."""
         if not re.fullmatch(r"[a-f0-9]{32}/[a-zA-Z0-9_-]+[.](png|npy|glb)", ref):
             raise ValueError("Invalid artifact reference")
         key, name = ref.split("/")
@@ -96,15 +103,19 @@ class Pipeline:
         return self.jobs[key].dir / name
 
     def image(self, ref):
+        """Read a published RGB frame."""
         return rgb(self.artifact(ref).read_bytes())
 
     def read_mask(self, ref, frame):
+        """Verify mask ownership before decoding it."""
+        self.artifact(ref)
         owner = self.jobs[ref.split("/")[0]]
         if owner.masks.get(ref) != frame:
             raise ValueError("Mask belongs to a different frame")
         return self.image(ref)[:, :, 0] > 0
 
     def prepare(self, j, files, video, full):
+        """Decode views, estimate geometry and optionally propose objects."""
         images = (
             list(video_frames(video, self.max_frames))
             if video
@@ -113,6 +124,8 @@ class Pipeline:
         j.frames = [j.save(f"frame{i}.png", im) for i, im in enumerate(images)]
         j.info["stage"] = "geometry"
         geometry = self.models.geometry(images)
+        if len(geometry) != len(images):
+            raise ValueError("Geometry must return one view per frame")
         views = [view[:3] for view in geometry]
         records = []
         for i, (world, cam, pose) in enumerate(views):
@@ -137,8 +150,6 @@ class Pipeline:
                     ),
                 }
             )
-        if len(views) != len(images):
-            raise ValueError("Missing geometry views")
         if not full:
             j.ready({"views": records})
             return
@@ -156,6 +167,7 @@ class Pipeline:
         )
 
     def finish(self, j, selection):
+        """Reconstruct the approved objects and assemble a playable scene."""
         j.info["stage"] = "objects"
         views = [
             (
@@ -177,24 +189,35 @@ class Pipeline:
         j.ready({"manifest": f"/scenes/{j.id}/manifest"})
 
     def segment(self, j, frame, points, box, prior):
+        """Validate user prompts and publish masks on the source grid."""
         image = self.image(frame)
         h, w = image.shape[:2]
-        if any(
-            len(p) != 3 or not (0 <= p[0] < w and 0 <= p[1] < h and p[2] in (0, 1))
+        if not isinstance(points, list) or any(
+            not isinstance(p, list)
+            or not all(type(v) in (int, float) for v in p)
+            or len(p) != 3
+            or not (0 <= p[0] < w and 0 <= p[1] < h and p[2] in (0, 1))
             for p in points
         ):
             raise ValueError("Invalid point coordinates or sign")
         if box is not None and not (
-            len(box) == 4 and 0 <= box[0] < box[2] <= w and 0 <= box[1] < box[3] <= h
+            isinstance(box, list)
+            and all(type(v) in (int, float) for v in box)
+            and len(box) == 4
+            and 0 <= box[0] < box[2] <= w
+            and 0 <= box[1] < box[3] <= h
         ):
             raise ValueError("Invalid box")
         masks = self.models.segment(
             image, points, box, self.read_mask(prior, frame) if prior else None
         )
+        if any(m.shape != image.shape[:2] for m in masks):
+            raise ValueError("Segmentation returned a misaligned mask")
         j.info["candidates"] = [j.mask(frame, m) for m in masks]
         j.ready({"frame": frame})
 
     def object(self, j, frame, mask, points):
+        """Validate uploaded point maps and produce a camera-space mesh."""
         image = self.image(frame)
         data = np.load(BytesIO(points), allow_pickle=False)
         if (
@@ -203,6 +226,15 @@ class Pipeline:
             or mask.shape != image.shape[:2]
         ):
             raise ValueError("Object inputs must use the same pixel grid")
+        if (
+            data.dtype.kind != "f"
+            or not mask.any()
+            or not np.isfinite(data[mask]).all()
+            or (data[mask, 2] <= 0).any()
+        ):
+            raise ValueError(
+                "Expected nonempty mask and finite, positive-depth camera points"
+            )
         mesh = self.models.object(image, mask, data)
         j.ready(
             {

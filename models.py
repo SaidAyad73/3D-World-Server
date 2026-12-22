@@ -9,6 +9,7 @@ from PIL import Image
 
 
 def required(name):
+    """Read a nonempty server setting or report its name."""
     value = os.environ.get(name, "").strip()
     if not value:
         raise RuntimeError(f"Configure {name} before using this model")
@@ -16,6 +17,7 @@ def required(name):
 
 
 def _geometry_model(device, checkpoint):
+    """Load the selected VGGT checkpoint for inference."""
     from vggt.models.vggt import VGGT
 
     return VGGT.from_pretrained(checkpoint).eval().to(device)
@@ -111,6 +113,7 @@ class Sam3:
 
 
 def _object_pipeline(device, config):
+    """Instantiate a trusted local SAM 3D pipeline on CUDA."""
     import torch
 
     if device != "cuda" or not torch.cuda.is_available():
@@ -180,6 +183,7 @@ class Models:
         self._model = None
 
     def release(self):
+        """Drop the active model and reclaim unused GPU storage."""
         if self._model is not None:
             import torch
 
@@ -189,6 +193,7 @@ class Models:
                 torch.cuda.empty_cache()
 
     def _use(self, loader):
+        """Keep the current loader resident until the requested stage changes."""
         if loader is not self._loader:
             self.release()
             self._model = loader(self.device)
@@ -196,6 +201,7 @@ class Models:
         return self._model
 
     def geometry(self, images: list[np.ndarray]):
+        """Recover camera and world point maps for all input views."""
         import torch
         from vggt.utils.pose_enc import pose_encoding_to_extri_intri
 
