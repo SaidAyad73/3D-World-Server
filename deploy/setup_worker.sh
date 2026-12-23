@@ -23,7 +23,23 @@ pip_install() {
 pip_install numpy==1.26.4 ninja setuptools==75.8.0 wheel packaging iopath
 pip_install --extra-index-url https://download.pytorch.org/whl/cu121 \
   torch==2.5.1+cu121 torchvision==0.20.1+cu121 xformers==0.0.28.post3
-if ! python -c 'import importlib.util as u, sys; sys.exit(u.find_spec("pytorch3d") is None)'; then
+if [[ -n ${PYTORCH3D_WHEEL:-} ]]; then
+  : "${PYTORCH3D_WHEEL_SHA256:?Set the SHA-256 of the trusted wheel}"
+  if [[ "$PYTORCH3D_WHEEL" != /* || ! -f "$PYTORCH3D_WHEEL" ]]; then
+    echo "PYTORCH3D_WHEEL must be an absolute path to a local wheel." >&2
+    exit 1
+  fi
+  python - "$PYTORCH3D_WHEEL" "$PYTORCH3D_WHEEL_SHA256" <<'PYTHON'
+import hashlib
+import sys
+
+with open(sys.argv[1], "rb") as file:
+    actual = hashlib.file_digest(file, "sha256").hexdigest()
+if actual != sys.argv[2].lower():
+    raise SystemExit("PyTorch3D wheel SHA-256 does not match")
+PYTHON
+  pip_install --no-deps "$PYTORCH3D_WHEEL"
+elif ! python -c 'import importlib.util as u, sys; sys.exit(u.find_spec("pytorch3d") is None)'; then
   FORCE_CUDA=1 pip_install --no-build-isolation -r requirements.p3d.txt
 fi
 pip_install 'numpy<2' astor==0.8.1 easydict==1.13 einops-exts==0.0.4 \
