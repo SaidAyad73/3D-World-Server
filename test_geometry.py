@@ -2,10 +2,12 @@ import os
 
 import numpy as np
 import pytest
+import trimesh
 
-from assembly import assemble
+from assembly import _place, assemble
 from models import _pad, _unproject
 from physics import component_schema, validate_components
+from sam3d import _sam3d_pointmap
 
 
 def test_camera_calibration_survives_padding():
@@ -70,3 +72,54 @@ def test_component_extension():
         assert validate_components(data, schema) == data
     with pytest.raises(ValueError, match="test_only.value"):
         validate_components({"test_only": {"value": "bad"}}, schema)
+
+
+def test_sam3d_pointmap_reuses_full_frame_and_native_depth():
+    image = np.zeros((2, 2, 3), dtype=np.uint8)
+    xyz = np.array(
+        [[[2.0, 3.0, 15.0], [1.0, 4.0, 12.0]], [[4.0, 3.0, 9.0], [2.0, -1.0, 30.0]]]
+    )
+    first = np.array([[True, False], [False, False]])
+    second = ~first
+    camera = _sam3d_pointmap(image, first, xyz)
+    np.testing.assert_array_equal(camera, _sam3d_pointmap(image, second, xyz))
+    np.testing.assert_array_equal(camera, xyz * [-1, -1, 1])
+    np.testing.assert_array_equal(_sam3d_pointmap(image, first, xyz * 2), camera * 2)
+
+
+def test_placement_keeps_model_pose_when_observations_disagree(caplog):
+    box = trimesh.creation.box(extents=[1, 2, 3])
+    box.apply_translation([4, 5, 8])
+    raw = box.export(file_type="glb")
+    camera = np.array(
+        [[[0.0, 0.0, 1.0], [1.0, 0.0, 1.0]], [[0.0, 1.0, 1.0], [1.0, 1.0, 2.0]]]
+    )
+    pose = np.eye(4)
+    pose[:3, 3] = [10.0, 20.0, 30.0]
+    mesh, center, size = _place(
+        (camera + pose[:3, 3], camera, pose), None, raw, np.eye(3), "fixture"
+    )
+    np.testing.assert_allclose(center, [14, 25, 38])
+    np.testing.assert_allclose(size, [1, 2, 3])
+    np.testing.assert_allclose(mesh.bounds.mean(axis=0), [0, 0, 0])
+    assert "preserving the model transform" in caplog.text
+
+
+def test_assembly_keeps_vertical_spacing_with_common_floor_shift():
+    y, x = np.indices((12, 20))
+    points = np.stack((x - 10, np.zeros_like(x), y + 1), axis=-1).astype(float)
+    pose = np.eye(4)
+    one = trimesh.creation.box(extents=[1, 1, 1])
+    two = one.copy()
+    one.apply_translation([-1, 2, 4])
+    two.apply_translation([1, -2, 4])
+    rows = [
+        ("one", "One", 0, None, one.export(file_type="glb")),
+        ("two", "Two", 0, None, two.export(file_type="glb")),
+    ]
+    scene = assemble(
+        [(points, points, pose)], rows, lambda *a: None, lambda *a, **k: {}
+    )
+    assert scene["objects"][2]["position"][1] - scene["objects"][1]["position"][
+        1
+    ] == pytest.approx(4)

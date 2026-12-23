@@ -203,27 +203,35 @@ def _object_pipeline(device, config, budget_mib):
     return reconstruct
 
 
-def _reconstruct(pipeline, image, mask, camera_xyz):
-    """Return a textured GLB with the predicted pose baked into OpenCV camera space."""
-    import torch
+_OPENCV_TO_SAM3D = np.array([-1, -1, 1], dtype=np.float32)
 
+
+def _sam3d_pointmap(image, mask, camera_xyz):
+    """Convert the full-frame camera axes while preserving native depth and scale."""
     if (
         camera_xyz.shape != image.shape
+        or camera_xyz.dtype.kind != "f"
         or mask.shape != image.shape[:2]
         or not mask.any()
     ):
         raise ValueError(
-            "Object reconstruction needs aligned RGB, XYZ and a nonempty mask"
+            "Object reconstruction needs aligned RGB, floating XYZ and a nonempty mask"
         )
+    # The upstream preprocessor normalizes the scene and passes its scale and
+    # shift to the pose decoder. A per-object rescale here would break that frame.
+    return np.asarray(camera_xyz, dtype=np.float32) * _OPENCV_TO_SAM3D
 
+
+def _reconstruct(pipeline, image, mask, camera_xyz):
+    """Return a textured GLB with the predicted pose baked into OpenCV camera space."""
+    import torch
     from sam3d_objects.utils.visualization import SceneVisualizer
 
-    # External point maps must already be in PyTorch3D conventions (left, up, forward).
-    axes = np.array([-1, -1, 1], dtype=np.float32)
+    pointmap = _sam3d_pointmap(image, mask, camera_xyz)
     rgba = np.dstack([image, mask.astype(bool).astype(np.uint8) * 255])
     out = pipeline.run(
         rgba,
-        pointmap=torch.from_numpy(camera_xyz.astype(np.float32) * axes),
+        pointmap=torch.from_numpy(pointmap),
         with_mesh_postprocess=False,
         with_texture_baking=True,
         with_layout_postprocess=False,
@@ -245,5 +253,5 @@ def _reconstruct(pipeline, image, mask, camera_xyz):
             trans_l2c=out["translation"].float(),
             scale_l2c=out["scale"].float(),
         )
-        mesh.vertices = cloud.points_list()[0].cpu().numpy() * axes
+        mesh.vertices = cloud.points_list()[0].cpu().numpy() * _OPENCV_TO_SAM3D
     return mesh.export(file_type="glb")

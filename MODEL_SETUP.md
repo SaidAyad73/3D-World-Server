@@ -59,3 +59,8 @@ Set `OBJECT_PYTHON` to the absolute path of that environment's interpreter befor
 A deployment with different model families can import `build` and pass a factory for its own `Models` instance and a factory for its physics estimator. The bundled model environment variables are read only by the default factories. Provider adapters implement the base classes in `contracts.py`. Include capability declarations on the classes and bind constructor settings with `functools.partial`.
 
 To reuse a built PyTorch3D wheel, export `PYTORCH3D_WHEEL` with its absolute path and `PYTORCH3D_WHEEL_SHA256` with its recorded SHA-256 before running `deploy/setup_worker.sh`. Use a wheel built for the pinned PyTorch3D revision, Python 3.11, Torch 2.5.1 with CUDA 12.1, Linux x86-64 and the target GPU architecture. The installer verifies the hash and checks that the CUDA extension imports. Keep locally compiled wheels outside the source repository.
+
+
+The SAM 3D adapter requires a full-frame camera-space point map on the source RGB pixel grid. Reuse it for every mask from that view. Convert OpenCV right-down-forward axes to left-up-forward, and keep depth and all dimensions in the original units. SAM 3D adjusts the predicted pose using the point-map normalization scale and shift. Do not normalize each object independently or claim metric scale for VGGT's relative output.
+
+The adapter bakes the learned object transform into its camera-space GLB. Assembly applies the view's camera-to-world transform and one common up direction and floor offset. It keeps the predicted pose and logs poor mask-point coverage for diagnosis. It neither rescales objects to fit the observed bounding box nor moves individual objects onto the floor.

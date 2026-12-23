@@ -1,5 +1,6 @@
 """Fit a playable scene in the point maps' native, relative units."""
 
+import logging
 import re
 from io import BytesIO
 
@@ -111,7 +112,7 @@ def _basis(views):
 
 
 def _place(view, mask, glb, basis, key):
-    """Fit a camera-space mesh to its observed surface and return local geometry."""
+    """Transform the predicted camera-space mesh once and keep its pose and scale."""
     points = _sample(_points(view, mask), 4096) @ basis.T
     if len(points) < 3 or _span(points) <= 0:
         raise ValueError(f"{key}: insufficient depth under the selected mask")
@@ -122,23 +123,17 @@ def _place(view, mask, glb, basis, key):
     if mesh.is_empty or not np.isfinite(mesh.bounds).all() or np.any(mesh.extents <= 0):
         raise ValueError(f"{key}: expected finite, non-degenerate mesh bounds")
 
-    # Retain the predicted pose when observed surface points agree with it.
-    # Otherwise align the dominant visible dimension and center, preserving aspect.
-    lo, hi = np.percentile(points, [2, 98], axis=0)
     size = mesh.extents
     center = mesh.bounds.mean(0)
-    ratio = np.max(hi - lo) / np.max(size)
-    outside = np.abs(points - center) - size / 2
-    if ratio > 1.3 or ratio < 0.5 or np.mean(outside.max(1) > size.max() * 0.1) > 0.3:
-        mesh.apply_translation(-center)
-        mesh.apply_scale(ratio)
-        mesh.apply_translation((lo + hi) / 2)
-        size = mesh.extents
-        center = mesh.bounds.mean(0)
-    if np.mean((np.abs(points - center) <= size / 2 + size.max() * 0.12).all(1)) < 0.6:
-        raise ValueError(
-            f"{key}: object does not fit observed points; check mask and pose"
+    coverage = np.mean((np.abs(points - center) <= size / 2 + size.max() * 0.12).all(1))
+    if coverage < 0.6:
+        logging.getLogger(__name__).warning(
+            "%s: predicted pose covers %.1f%% of masked points; preserving the model transform",
+            key,
+            coverage * 100,
         )
+
+    # Rebase the exported asset for the collider. The manifest restores this center.
     mesh.apply_translation(-center)
     return mesh, center, size
 
@@ -183,16 +178,20 @@ def assemble(views, instances, write, physics, units="relative") -> dict:
     floor = lower[1]
     low = np.minimum(lower[[0, 2]], cameras[:, [0, 2]].min(0))
     high = np.maximum(upper[[0, 2]], cameras[:, [0, 2]].max(0))
-    height = max(upper[1] - floor, (high - low).max() / 3)
-    objects = []
-    occupied = []
+    placed = []
     seen = set()
     for key, label, index, mask, glb in instances:
         if key in seen or key.startswith("shell-") or not re.fullmatch(r"[\w-]+", key):
             raise ValueError(f"Duplicate or invalid object ID: {key}")
         seen.add(key)
         mesh, center, size = _place(views[index], mask, glb, basis, key)
-        center[1] = max(size[1] / 2, center[1] - floor)
+        floor = min(floor, center[1] - size[1] / 2)
+        placed.append((key, label, mesh, center, size))
+    height = max(upper[1] - floor, (high - low).max() / 3)
+    objects = []
+    occupied = []
+    for key, label, mesh, center, size in placed:
+        center[1] -= floor
         height = max(height, center[1] + size[1] / 2)
         corner = center[[0, 2]]
         half = size[[0, 2]] / 2
