@@ -42,19 +42,45 @@ class VGGTAdapter(SceneReconstructor):
 class Sam3DAdapter(ObjectReconstructor):
     capabilities = Capabilities(("image", "mask", "camera_xyz"), (), ("glb",), 1)
 
-    def __init__(self, device, config, budget_mib, python=None):
+    def __init__(
+        self,
+        device,
+        config,
+        budget_mib,
+        python=None,
+        texture_mode="baked",
+        layout_postprocess=False,
+    ):
         if python:
             from object_worker import external_objects
 
-            self.predict = external_objects(device, config, budget_mib, python)
+            self.predict = external_objects(
+                device,
+                config,
+                budget_mib,
+                python,
+                texture_mode=texture_mode,
+                layout_postprocess=layout_postprocess,
+            )
         else:
             from sam3d import _object_pipeline
 
-            self.predict = _object_pipeline(device, config, budget_mib)
+            self.predict = _object_pipeline(
+                device,
+                config,
+                budget_mib,
+                texture_mode=texture_mode,
+                layout_postprocess=layout_postprocess,
+            )
 
     def __call__(self, image, mask=None, camera_xyz=None):
         self.capabilities.check(image=image, mask=mask, camera_xyz=camera_xyz)
         return self.predict(image, mask, camera_xyz)
+
+    def close(self):
+        close_fn = getattr(self.predict, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 def grid_points(height, width, side):
@@ -79,26 +105,91 @@ def proposals(masks, scores, confidence, overlap):
 
 
 class Sam3(ObjectSegmenter):
-    """Prompt the SAM 3 tracker on a grid or with user corrections."""
+    """Prompt SAM 3 on a grid, with text concepts, or with user corrections."""
 
     capabilities = Capabilities(
-        ("image",), ("points", "box", "prior"), ("masks", "automatic"), 1
+        ("image",), ("points", "box", "prior", "text"), ("masks", "automatic"), 1
     )
 
     def __init__(self, device, checkpoint, side, confidence, overlap):
-        from transformers import Sam3TrackerModel, Sam3TrackerProcessor
-
-        self.processor = Sam3TrackerProcessor.from_pretrained(checkpoint)
-        self.model = Sam3TrackerModel.from_pretrained(checkpoint).eval().to(device)
+        self.device = device
+        self.checkpoint = checkpoint
         self.side, self.confidence, self.overlap = side, confidence, overlap
+        self.processor = None
+        self.model = None
+        self.text_processor = None
+        self.text_model = None
 
-    def __call__(self, image, points=None, box=None, prior=None):
+    def _ensure_tracker(self):
+        if self.model is None:
+            if self.text_model is not None:
+                self.text_model = self.text_processor = None
+                gc.collect()
+            from transformers import Sam3TrackerModel, Sam3TrackerProcessor
+
+            self.processor = Sam3TrackerProcessor.from_pretrained(self.checkpoint)
+            self.model = Sam3TrackerModel.from_pretrained(self.checkpoint).eval().to(self.device)
+
+    def _ensure_text_model(self):
+        if self.text_model is None:
+            if self.model is not None:
+                self.model = self.processor = None
+                gc.collect()
+            try:
+                from transformers import Sam3Model, Sam3Processor
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Installed transformers version does not provide Sam3Model for text prompts"
+                ) from exc
+            self.text_processor = Sam3Processor.from_pretrained(self.checkpoint)
+            self.text_model = Sam3Model.from_pretrained(self.checkpoint).eval().to(self.device)
+
+    def close(self):
+        self.model = self.processor = None
+        self.text_model = self.text_processor = None
+
+    def __call__(self, image, points=None, box=None, prior=None, text=None):
         """Decode prompts and return boolean masks on the original grid."""
         import torch
 
-        self.capabilities.check(image=image, points=points, box=box, prior=prior)
+        self.capabilities.check(
+            image=image, points=points, box=box, prior=prior, text=text
+        )
         points = points or []
         shape = image.shape[:2]
+        if text is not None:
+            if points or box is not None or prior is not None:
+                raise ValueError("Combine text prompts without spatial point/box prompts")
+            phrase = str(text).strip()
+            if not phrase:
+                raise ValueError("Text prompt must be non-empty")
+            self._ensure_text_model()
+            with torch.inference_mode():
+                inputs = self.text_processor(
+                    images=Image.fromarray(image), text=phrase, return_tensors="pt"
+                ).to(self.text_model.device)
+                outputs = self.text_model(**inputs)
+                target_sizes = inputs.get("original_sizes")
+                sizes = (
+                    target_sizes.tolist()
+                    if target_sizes is not None
+                    else [list(shape)]
+                )
+                results = self.text_processor.post_process_instance_segmentation(
+                    outputs,
+                    threshold=self.confidence,
+                    mask_threshold=0.5,
+                    target_sizes=sizes,
+                )[0]
+                masks_tensor = results["masks"]
+                scores_tensor = results["scores"]
+                raw_masks = [
+                    m.detach().cpu().numpy().astype(bool) for m in masks_tensor
+                ]
+                scores = scores_tensor.detach().cpu().numpy()
+                return proposals(raw_masks, scores, self.confidence, self.overlap)
+
+        self._ensure_tracker()
         auto = not points and box is None and prior is None
         prompts = {}
         if auto:
@@ -220,7 +311,9 @@ class Models:
             import sys
 
             torch = sys.modules.get("torch")
-
+            close_fn = getattr(self._model, "close", None)
+            if callable(close_fn):
+                close_fn()
             self._loader = self._model = None
             gc.collect()
             if torch is not None and torch.cuda.is_available():
@@ -243,14 +336,19 @@ class Models:
             raise ValueError("Too many views for geometry adapter")
         return self._use(self.geometry_loader)(images)
 
-    def segment(self, image, points, box, prior):
+    def segment(self, image, points, box, prior, text=None):
         """Run the injected segmentation adapter on source pixels."""
         cap = self.stages.get("segmentation")
         if cap is None:
             raise ValueError("Segmentation disabled")
         prompts = {
             k: v
-            for k, v in {"points": points or None, "box": box, "prior": prior}.items()
+            for k, v in {
+                "points": points or None,
+                "box": box,
+                "prior": prior,
+                "text": text,
+            }.items()
             if v is not None
         }
         cap.check(image=image, **prompts)

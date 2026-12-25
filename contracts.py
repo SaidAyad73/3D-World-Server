@@ -71,8 +71,18 @@ class ObjectSegmenter(ABC):
     capabilities: Capabilities
 
     @abstractmethod
-    def __call__(self, image, points=None, box=None, prior=None) -> list[np.ndarray]:
+    def __call__(
+        self, image, points=None, box=None, prior=None, text=None
+    ) -> list[np.ndarray]:
         """Return aligned boolean masks for the source frame."""
+
+
+class SceneAnalyzer(ABC):
+    capabilities: Capabilities
+
+    @abstractmethod
+    def __call__(self, image: np.ndarray) -> list[str]:
+        """Propose distinct reconstructable object phrases for the source frame."""
 
 
 class ObjectReconstructor(ABC):

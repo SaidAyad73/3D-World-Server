@@ -22,8 +22,11 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
 
     @asynccontextmanager
     async def lifespan(app):
-        """Close the worker after serving requests."""
+        """Close the worker and model processes after serving requests."""
         yield
+        release_fn = getattr(core.models, "release", None)
+        if callable(release_fn):
+            release_fn()
         pool.shutdown()
 
     app = FastAPI(lifespan=lifespan)
@@ -209,8 +212,9 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
         points: str = Form("[]"),
         box: str = Form("null"),
         prior: str = Form(""),
+        text: str = Form(""),
     ):
-        """Queue automatic or prompted segmentation."""
+        """Queue automatic, text-guided, or spatial-prompted segmentation."""
         j = core.new()
         return submit(
             j,
@@ -220,6 +224,7 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
             json.loads(points),
             json.loads(box),
             prior,
+            text.strip() or None,
         )
 
     @app.post("/objects", status_code=202)

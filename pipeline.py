@@ -10,8 +10,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from assembly import assemble, associate
-from contracts import PhysicsEstimator, View
+from assembly import assemble, associate, clean_nested_masks
+from contracts import PhysicsEstimator, SceneAnalyzer, View
 
 
 def rgb(data):
@@ -66,13 +66,13 @@ class Job:
         self.assets.add(name)
         return self.id + "/" + name
 
-    def mask(self, frame, data):
+    def mask(self, frame, data, label="unknown"):
         """Persist a nonempty mask with its source frame."""
         if not data.any():
             raise ValueError("Mask is empty")
         ref = self.save(uuid4().hex + ".png", data.astype("uint8") * 255)
         self.masks[ref] = frame
-        return {"id": uuid4().hex, "frame": frame, "mask": ref, "label": "unknown"}
+        return {"id": uuid4().hex, "frame": frame, "mask": ref, "label": label}
 
     def ready(self, result):
         """Publish the completed job result."""
@@ -80,12 +80,23 @@ class Job:
 
 
 class Pipeline:
-    def __init__(self, root, models, physics: PhysicsEstimator, revision, max_frames):
+    def __init__(
+        self,
+        root,
+        models,
+        physics: PhysicsEstimator,
+        revision,
+        max_frames,
+        scene_analyzer: SceneAnalyzer | None = None,
+        segmentation_mode: str = "auto",
+    ):
         self.root = Path(root)
         self.models = models
         self.physics = physics
         self.revision = revision
         self.max_frames = max_frames
+        self.scene_analyzer = scene_analyzer
+        self.segmentation_mode = segmentation_mode
         self.jobs = {}
 
     def new(self):
@@ -96,7 +107,7 @@ class Pipeline:
 
     def artifact(self, ref):
         """Resolve only published artifacts of known jobs."""
-        if not re.fullmatch(r"[a-f0-9]{32}/[a-zA-Z0-9_-]+[.](png|npy|glb)", ref):
+        if not re.fullmatch(r"[a-f0-9]{32}/[a-zA-Z0-9_-]+[.](png|npy|glb|json)", ref):
             raise ValueError("Invalid artifact reference")
         key, name = ref.split("/")
         if key not in self.jobs or name not in self.jobs[key].assets:
@@ -176,7 +187,34 @@ class Pipeline:
         object_cap = self.models.stages.get("objects")
         segment_cap = self.models.stages.get("segmentation")
         candidates = []
-        if segment_cap and "automatic" in segment_cap.outputs:
+        if (
+            self.segmentation_mode == "guided"
+            and self.scene_analyzer is not None
+            and segment_cap
+            and segment_cap.accepts("text")
+        ):
+            j.info["stage"] = "segmentation"
+            masks = []
+            labels = []
+            for im in images:
+                phrases = self.scene_analyzer(im)
+                frame_masks = []
+                frame_labels = []
+                for phrase in phrases:
+                    for m in self.models.segment(im, [], None, None, text=phrase):
+                        if any(
+                            (m & other).sum() >= 0.8 * (m | other).sum()
+                            for other in frame_masks
+                        ):
+                            continue
+                        frame_masks.append(m)
+                        frame_labels.append(phrase)
+                masks.append(frame_masks)
+                labels.append(frame_labels)
+            for track in associate(views, masks):
+                i, k = max(track, key=lambda pair: masks[pair[0]][pair[1]].sum())
+                candidates.append(j.mask(j.frames[i], masks[i][k], label=labels[i][k]))
+        elif segment_cap and "automatic" in segment_cap.outputs:
             j.info["stage"] = "segmentation"
             masks = [self.models.segment(im, [], None, None) for im in images]
             for track in associate(views, masks):
@@ -204,18 +242,48 @@ class Pipeline:
             )
             for v in j.views
         ]
-        instances = []
-        for item in selection.objects:
+        raw_items = []
+        by_frame = {}
+        for pos, item in enumerate(selection.objects):
             idx = j.frames.index(item.frame)
             mask = self.read_mask(item.mask, item.frame) if item.mask else None
+            raw_items.append([item, idx, mask])
+            if mask is not None:
+                by_frame.setdefault(idx, []).append(pos)
+
+        hygiene_logs = []
+        for idx, positions in by_frame.items():
+            if len(positions) < 2:
+                continue
+            cleaned, changes = clean_nested_masks(
+                views[idx], [raw_items[p][2] for p in positions]
+            )
+            for p, clean_mask in zip(positions, cleaned):
+                raw_items[p][2] = clean_mask
+            for change in changes:
+                hygiene_logs.append({"frame": idx, **change})
+
+        instances = []
+        for item, idx, mask in raw_items:
             mesh = self.models.object(self.image(item.frame), mask, views[idx][1])
             instances.append((item.id, item.label, idx, mask, mesh))
         j.info["stage"] = "assembly-and-physics"
-        j.scene = assemble(views, instances, j.save, self.physics, j.views[0]["units"])
+        audit = {"mask_hygiene": hygiene_logs}
+        j.scene = assemble(
+            views,
+            instances,
+            j.save,
+            self.physics,
+            j.views[0]["units"],
+            audit_out=audit,
+        )
+        audit_ref = j.save(
+            "placement-audit.json", json.dumps(audit, indent=2).encode("utf8")
+        )
         json.dumps(j.scene, allow_nan=False)
-        j.ready({"manifest": f"/scenes/{j.id}/manifest"})
+        j.ready({"manifest": f"/scenes/{j.id}/manifest", "audit": audit_ref})
 
-    def segment(self, j, frame, points, box, prior):
+    def segment(self, j, frame, points, box, prior, text=None):
         """Validate user prompts and publish masks on the source grid."""
         image = self.image(frame)
         h, w = image.shape[:2]
@@ -235,12 +303,15 @@ class Pipeline:
             and 0 <= box[1] < box[3] <= h
         ):
             raise ValueError("Invalid box")
-        masks = self.models.segment(
-            image, points, box, self.read_mask(prior, frame) if prior else None
-        )
+        prior_mask = self.read_mask(prior, frame) if prior else None
+        if text is not None:
+            masks = self.models.segment(image, points, box, prior_mask, text=text)
+        else:
+            masks = self.models.segment(image, points, box, prior_mask)
         if any(m.shape != image.shape[:2] for m in masks):
             raise ValueError("Segmentation returned a misaligned mask")
-        j.info["candidates"] = [j.mask(frame, m) for m in masks]
+        label = text.strip() if isinstance(text, str) and text.strip() else "unknown"
+        j.info["candidates"] = [j.mask(frame, m, label=label) for m in masks]
         j.ready({"frame": frame})
 
     def object(self, j, frame, mask, points):

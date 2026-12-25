@@ -6,7 +6,12 @@ from dotenv import load_dotenv
 
 from api import create_app
 from models import Models, Sam3, Sam3DAdapter, VGGTAdapter, required
-from physics import Physics, component_schema
+from physics import (
+    DefaultPhysics,
+    Physics,
+    VisionSceneAnalyzer,
+    component_schema,
+)
 from pipeline import Pipeline
 
 
@@ -17,6 +22,10 @@ def default_models():
     overlap = float(required("MASK_DUPLICATE_IOU"))
     if side < 1 or not 0 <= confidence <= 1 or not 0 < overlap <= 1:
         raise ValueError("Set a positive grid size, score in [0,1] and IoU in (0,1]")
+    texture_mode = os.environ.get("OBJECT_TEXTURE_MODE", "baked").strip() or "baked"
+    layout_postprocess = (
+        os.environ.get("OBJECT_LAYOUT_POSTPROCESS", "false").strip().lower() == "true"
+    )
     return Models(
         required("MODEL_DEVICE"),
         partial(VGGTAdapter, checkpoint=required("GEOMETRY_MODEL")),
@@ -32,33 +41,62 @@ def default_models():
             config=required("OBJECT_MODEL_CONFIG"),
             budget_mib=int(required("OBJECT_VRAM_MIB")),
             python=os.environ.get("OBJECT_PYTHON"),
+            texture_mode=texture_mode,
+            layout_postprocess=layout_postprocess,
         ),
     )
 
 
 def default_physics():
-    """Bind the optional-attribute estimator to client-owned schema."""
+    """Bind the LLM estimator when configured, otherwise use schema defaults."""
+    schema = component_schema(required("CLIENT_CONTRACT"))
+    provider = os.environ.get("PHYSICS_PROVIDER", "").strip().lower()
+    base = os.environ.get("OPENAI_BASE_URL", "").strip()
+    if provider == "default" or (not provider and not base):
+        return DefaultPhysics(schema)
     return Physics(
         required("OPENAI_BASE_URL"),
         required("OPENAI_API_KEY"),
         required("OPENAI_MODEL"),
         float(required("LLM_TIMEOUT_SECONDS")),
-        component_schema(required("CLIENT_CONTRACT")),
+        schema,
     )
 
 
-def build(models_factory=default_models, physics_factory=default_physics):
+def default_analyzer():
+    """Build the optional Vision-LLM scene analyzer when guided segmentation is enabled."""
+    mode = os.environ.get("SEGMENTATION_MODE", "auto").strip().lower()
+    if mode != "guided":
+        return None
+    return VisionSceneAnalyzer(
+        required("OPENAI_BASE_URL"),
+        required("OPENAI_API_KEY"),
+        required("OPENAI_MODEL"),
+        float(required("LLM_TIMEOUT_SECONDS")),
+    )
+
+
+def build(
+    models_factory=default_models,
+    physics_factory=default_physics,
+    analyzer_factory=default_analyzer,
+):
     """Wire an application using provider factories supplied by the deployment."""
     load_dotenv()
     max_frames = int(required("MAX_FRAMES"))
     if max_frames < 1:
         raise ValueError("MAX_FRAMES must be positive")
+    segmentation_mode = os.environ.get("SEGMENTATION_MODE", "auto").strip().lower() or "auto"
+    if segmentation_mode not in ("auto", "guided"):
+        raise ValueError("SEGMENTATION_MODE must be 'auto' or 'guided'")
     pipeline = Pipeline(
         required("DATA_DIR"),
         models_factory(),
         physics_factory(),
         required("MODEL_REVISION"),
         max_frames,
+        scene_analyzer=analyzer_factory(),
+        segmentation_mode=segmentation_mode,
     )
     return create_app(
         pipeline,

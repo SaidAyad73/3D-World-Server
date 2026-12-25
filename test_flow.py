@@ -34,11 +34,14 @@ class Fixture:
             results.append((xyz, xyz, np.eye(4), np.eye(3)))
         return results
 
-    def segment(self, image, points, box, prior):
+    def segment(self, image, points, box, prior, text=None):
         mask = np.zeros(image.shape[:2], bool)
         mask[20:42, 22:44] = True
         if points:
             mask[20:22] = False
+        if text == "cup":
+            mask = np.zeros(image.shape[:2], bool)
+            mask[24:32, 24:32] = True
         return [mask]
 
     def object(self, image, mask, camera_xyz):
@@ -332,3 +335,88 @@ def test_scene_without_segmentation(tmp_path):
             ),
         )
         assert result["status"] == "ready"
+
+
+def test_guided_segmentation_text_prompt_and_audit_artifact(tmp_path):
+    from models import Models
+    from physics import DefaultPhysics, component_schema
+
+    class FakeAnalyzer:
+        def __call__(self, image):
+            return ["cup", "sofa"]
+
+    class FakeSeg:
+        capabilities = Capabilities(("image",), ("points", "box", "prior", "text"), ("masks", "automatic"), 1)
+
+        def __init__(self, device):
+            self.device = device
+
+        def __call__(self, image, points=None, box=None, prior=None, text=None):
+            m = np.zeros(image.shape[:2], bool)
+            if text == "cup":
+                m[22:28, 22:28] = True
+            else:
+                m[16:40, 16:40] = True
+            return [m]
+
+    class FakeGeom:
+        capabilities = Capabilities(("images",), (), ("camera_xyz", "world_xyz", "pose", "intrinsics"))
+
+        def __init__(self, device):
+            self.device = device
+
+        def __call__(self, images):
+            return Fixture().geometry(images)
+
+    class FakeObj:
+        capabilities = Capabilities(("image", "mask", "camera_xyz"), (), ("glb",), 1)
+
+        def __init__(self, device):
+            self.device = device
+
+        def __call__(self, image, mask=None, camera_xyz=None):
+            return trimesh.creation.box(extents=[0.4, 0.4, 0.4]).export(file_type="glb")
+
+    models = Models("cpu", FakeGeom, FakeSeg, FakeObj)
+    schema = component_schema(os.environ["CLIENT_CONTRACT"])
+    core = Pipeline(
+        tmp_path,
+        models,
+        DefaultPhysics(schema),
+        "guided-test",
+        2,
+        scene_analyzer=FakeAnalyzer(),
+        segmentation_mode="guided",
+    )
+    app = create_app(core, "test", "http://test", 1000000)
+    with TestClient(app, headers={"Authorization": "Bearer test"}) as c:
+        photo = io.BytesIO()
+        Image.new("RGB", (64, 64)).save(photo, format="PNG")
+        pending = wait(
+            c, c.post("/scenes", files={"images": ("frame.png", photo.getvalue())})
+        )
+        labels = {item["label"] for item in pending["candidates"]}
+        assert labels == {"cup", "sofa"}
+
+        text_seg = wait(
+            c,
+            c.post(
+                "/segmentations",
+                data={"frame": pending["candidates"][0]["frame"], "text": "cup"},
+            ),
+        )
+        assert text_seg["candidates"][0]["label"] == "cup"
+
+        ready = wait(
+            c,
+            c.put(
+                "/scenes/" + pending["id"] + "/selection",
+                json={"objects": pending["candidates"]},
+            ),
+        )
+        audit_ref = ready["result"]["audit"]
+        job_id, name = audit_ref.split("/")
+        audit_resp = c.get(f"/jobs/{job_id}/artifacts/{name}")
+        assert audit_resp.status_code == 200
+        audit_json = audit_resp.json()
+        assert "before" in audit_json and "after" in audit_json

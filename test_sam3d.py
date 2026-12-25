@@ -77,3 +77,137 @@ def test_only_active_network_moves_and_custom_decoder_keeps_precision():
     decoder.cpu.assert_called_once()
     condition.cpu.assert_not_called()
     generator.cpu.assert_not_called()
+
+
+def test_budget_lru_keeps_resident_and_evicts_only_when_exceeding_budget():
+    torch = Mock()
+    torch.nn.Linear = torch.nn.Conv2d = torch.nn.Conv3d = Mock
+    allocated = [0]
+    torch.cuda.memory_allocated.side_effect = lambda: allocated[0]
+
+    def make_module(size_mib):
+        m = Mock()
+        param = Mock()
+        param.numel.return_value = size_mib * _MIB // 4
+        param.element_size.return_value = 4
+        m.parameters.return_value = [param]
+        m.buffers.return_value = []
+        m.modules.return_value = [m]
+        m.to.side_effect = lambda dev: allocated.__setitem__(0, allocated[0] + size_mib * _MIB)
+        m.cpu.side_effect = lambda: allocated.__setitem__(0, max(0, allocated[0] - size_mib * _MIB))
+        return m
+
+    m1 = make_module(3000)
+    m2 = make_module(3000)
+    m3 = make_module(4000)
+    pipeline = SimpleNamespace(
+        device="cuda",
+        models={"m1": m1, "m2": m2, "m3": m3},
+        condition_embedders={},
+    )
+    _page_weights(pipeline, torch, budget_mib=9000, headroom_mib=1000)
+
+    act1 = m1.register_forward_pre_hook.call_args.args[0]
+    act2 = m2.register_forward_pre_hook.call_args.args[0]
+    act3 = m3.register_forward_pre_hook.call_args.args[0]
+    off1 = m1.register_forward_hook.call_args.args[0]
+
+    act1(m1, ())
+    off1(m1, (), None)
+    assert m1.cpu.call_count == 0
+    # Re-activating m1 when already resident performs zero CUDA transfers.
+    act1(m1, ())
+    assert m1.to.call_count == 1
+
+    # m2 fits alongside m1 (3000 + 3000 + 1000 <= 9000)
+    act2(m2, ())
+    assert m1.cpu.call_count == 0
+
+    # m3 requires 4000 + 1000 headroom = 5000; 6000 allocated -> evicts LRU m1 first
+    act3(m3, ())
+    assert m1.cpu.call_count == 1
+    assert m2.cpu.call_count == 0
+
+    # Explicit eviction before texture baking clears remaining inactive modules
+    pipeline._evict_all()
+    assert m2.cpu.call_count == 1
+    assert m3.cpu.call_count == 1
+
+
+def test_persistent_worker_reuses_frame_isolates_errors_and_closes(tmp_path):
+    import sys
+    from pathlib import Path
+    import numpy as np
+    import trimesh
+    from object_worker import PersistentObjectWorker
+
+    helper = tmp_path / "fake_worker.py"
+    helper.write_text(
+        """
+import json, sys
+from pathlib import Path
+import numpy as np
+import trimesh
+
+print(json.dumps({"ready": True, "cold_load_s": 0.01, "host_rss_mib": 128.0}), flush=True)
+cached = None
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["op"] == "shutdown":
+        print(json.dumps({"ok": True}), flush=True)
+        break
+    root = Path(req["dir"])
+    if not req["reuse_frame"]:
+        assert (root / "image.npy").is_file() and (root / "camera.npy").is_file()
+        cached = (np.load(root / "image.npy"), np.load(root / "camera.npy"))
+    else:
+        assert not (root / "image.npy").exists() and not (root / "camera.npy").exists()
+    mask = np.load(root / "mask.npy")
+    if mask.sum() == 1:
+        print(json.dumps({"ok": False, "kind": "resource", "message": "OOM on mask", "frame_cached": True}), flush=True)
+        continue
+    (root / "mesh.glb").write_bytes(trimesh.creation.box().export(file_type="glb"))
+    print(json.dumps({"ok": True, "elapsed_s": 0.01, "host_rss_mib": 128.0}), flush=True)
+""".strip(),
+        encoding="utf8",
+    )
+
+    # Point PersistentObjectWorker at our synthetic helper script via a tiny wrapper module
+    worker = PersistentObjectWorker(
+        executable=Path(sys.executable),
+        device="cpu",
+        checkpoint=helper,
+        budget_mib=1024,
+    )
+    # Override command target cleanly to run the helper script instead of object_worker.py
+    orig_start = worker._start
+
+    def start_helper():
+        import subprocess
+
+        worker._process = subprocess.Popen(
+            [sys.executable, str(helper)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,
+            text=True,
+            encoding="utf8",
+            bufsize=1,
+        )
+        banner = worker._process.stdout.readline()
+        assert '"ready": true' in banner
+
+    worker._start = start_helper
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    camera = np.ones((4, 4, 3), dtype=np.float32)
+    m1 = np.zeros((4, 4), dtype=bool)
+    m1[0, 0] = True
+    m2 = np.ones((4, 4), dtype=bool)
+
+    with pytest.raises(RuntimeError, match="OOM on mask"):
+        worker(image, m1, camera)
+    # Worker stays alive and reuses the cached frame for mask 2
+    glb = worker(image, m2, camera)
+    assert glb.startswith(b"glTF")
+    worker.close()
+    assert worker._process is None
