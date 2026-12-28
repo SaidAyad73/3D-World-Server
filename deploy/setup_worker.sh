@@ -59,5 +59,5 @@ python -c 'import torch; from nvdiffrast.torch import RasterizeCudaContext; Rast
 # Install just the inference imports above and MoGe's pinned geometry helper.
 pip_install --no-deps 'git+https://github.com/EasternJournalist/utils3d.git@3913c65d81e05e47b9f367250cf8c0f7462a0900' \
   "$(grep '^MoGe @ ' requirements.txt)" -e .
-python patching/hydra
+python patching/hydra || echo "Warning: upstream patching/hydra failed (stale URL); continuing with stock hydra 1.3.2" >&2
 LIDRA_SKIP_INIT=true python -c 'import torch; from pytorch3d import _C; from sam3d_objects.pipeline.inference_pipeline_pointmap import InferencePipelinePointMap; from sam3d_objects.utils.visualization import SceneVisualizer'
