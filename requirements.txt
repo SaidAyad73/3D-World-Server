@@ -2,6 +2,7 @@ fastapi>=0.115,<1
 uvicorn>=0.32
 python-multipart>=0.0.20
 httpx>=0.28
+openai>=1.50
 numpy>=1.26
 scipy>=1.13
 pillow>=11
@@ -9,5 +10,3 @@ trimesh>=4.5
 opencv-python-headless>=4.10
 python-dotenv>=1
 jsonschema>=4.22
-mediapipe
-websockets
