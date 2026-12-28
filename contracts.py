@@ -70,6 +70,8 @@ class Candidate(BaseModel):
     frame: str
     mask: str | None = None
     label: str = Field(min_length=1, max_length=100)
+    material: str = Field(default="unknown", max_length=100)
+    physics: dict | None = None
 
 
 class Selection(BaseModel):

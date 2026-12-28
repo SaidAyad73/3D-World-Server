@@ -12,6 +12,7 @@ from PIL import Image, ImageOps
 
 from assembly import assemble, associate, clean_nested_masks
 from contracts import PhysicsEstimator, SceneAnalyzer, View
+from physics import validate_components
 
 
 def rgb(data: bytes) -> np.ndarray:
@@ -186,10 +187,28 @@ class Pipeline:
                     raw_items[p][2] = cm
                 hygiene_logs.extend({"frame": idx, **c} for c in changes)
 
-        instances = [(it.id, it.label, idx, m, self.models.object(self.image(it.frame), m, views[idx][1])) for it, idx, m in raw_items]
+        schema = getattr(self.physics, "schema", None)
+        for it, _, _ in raw_items:
+            if it.physics is not None and schema is not None:
+                validate_components(it.physics, schema)
+
+        total = len(raw_items)
+        instances = []
+        for pos, (it, idx, m) in enumerate(raw_items, 1):
+            j.info["stage"] = f"objects ({pos}/{total}: {it.label})"
+            instances.append((it.id, it.label, idx, m, self.models.object(self.image(it.frame), m, views[idx][1])))
+
         j.info["stage"] = "assembly-and-physics"
         audit = {"mask_hygiene": hygiene_logs}
-        j.scene = assemble(views, instances, j.save, self.physics, j.views[0]["units"], audit_out=audit)
+        item_iter = iter(it for it, _, _ in raw_items)
+
+        def resolve_physics(label, size, units="relative"):
+            cur = next(item_iter)
+            if cur.physics is not None:
+                return cur.physics
+            return self.physics(label, size, units=units, material=cur.material or "unknown")
+
+        j.scene = assemble(views, instances, j.save, resolve_physics, j.views[0]["units"], audit_out=audit)
         audit_ref = j.save("placement-audit.json", json.dumps(audit, indent=2).encode("utf8"))
         json.dumps(j.scene, allow_nan=False)
         j.ready({"manifest": f"/scenes/{j.id}/manifest", "audit": audit_ref})
