@@ -1,43 +1,108 @@
-"""Cross-device server launcher: installs requirements and starts the server."""
+"""Cross-device server launcher: installs dependencies, sets up models, and starts the server."""
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
+import shutil
 import signal
 import subprocess
 import sys
 from pathlib import Path
 
+from dotenv import dotenv_values
+
 SERVER_DIR = Path(__file__).resolve().parent
+SAM3D_REPO_URL = "https://github.com/facebookresearch/sam-3d-objects.git"
+SAM3D_PINNED_REV = "f91db411c50efee93d8db7aeb323885650f6f722"
+VGGT_SPEC = "vggt @ git+https://github.com/facebookresearch/vggt.git@a288dd0f14786c93483e45524328726ab7b1b4ce"
 
 
 def install_requirements(python: str, requirements: Path) -> None:
-    """Install server Python dependencies from requirements.txt."""
     if not requirements.is_file():
         raise FileNotFoundError(f"Requirements file not found: {requirements}")
+    subprocess.run([python, "-m", "pip", "install", "-q", "-r", str(requirements)], cwd=SERVER_DIR, check=True)
+
+
+def ensure_geometry_and_segmentation(python: str) -> None:
+    if importlib.util.find_spec("vggt") is not None:
+        return
+    subprocess.run([python, "-m", "pip", "install", "-q", "--no-deps", VGGT_SPEC], check=True)
     subprocess.run(
-        [python, "-m", "pip", "install", "-r", str(requirements)],
-        cwd=SERVER_DIR,
+        [python, "-m", "pip", "install", "-q", "einops", "safetensors", "huggingface-hub", "iopath", "transformers"],
         check=True,
     )
 
 
+def ensure_sam3d_worker(python: str, env: dict[str, str]) -> None:
+    """Ensure the isolated Python 3.11 SAM 3D worker venv and checkpoint exist on Linux CUDA hosts."""
+    if sys.platform != "linux" or not shutil.which("nvidia-smi"):
+        return
+    config_raw = env.get("OBJECT_MODEL_CONFIG", "").strip()
+    source_raw = env.get("SAM3D_SOURCE", "").strip()
+    model_dir_raw = env.get("OBJECT_MODEL_DIR", "").strip()
+    worker_py_raw = env.get("OBJECT_PYTHON", "").strip()
+    model_id = env.get("OBJECT_MODEL_ID", "facebook/sam-3d-objects").strip()
+
+    if not config_raw or not worker_py_raw or not source_raw or not model_dir_raw:
+        return
+
+    config_path = Path(config_raw)
+    source_path = Path(source_raw)
+    model_dir = Path(model_dir_raw)
+    worker_py = Path(worker_py_raw)
+    venv_dir = worker_py.parent.parent
+
+    if not source_path.is_dir():
+        subprocess.run(["git", "clone", SAM3D_REPO_URL, str(source_path)], check=True)
+        subprocess.run(["git", "-C", str(source_path), "checkout", SAM3D_PINNED_REV], check=True)
+
+    worker_ready = (
+        worker_py.is_file()
+        and subprocess.run(
+            [str(worker_py), "-c", "from sam3d_objects.pipeline.inference_pipeline_pointmap import InferencePipelinePointMap"],
+            env={**env, "LIDRA_SKIP_INIT": "true"},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+    )
+    if not worker_ready:
+        if not shutil.which("uv"):
+            subprocess.run([python, "-m", "pip", "install", "-q", "uv"], check=True)
+        if not worker_py.is_file():
+            subprocess.run(["uv", "venv", "--seed", "--python", "3.11", str(venv_dir)], check=True)
+        cuda_arch = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"], text=True
+        ).splitlines()[0].strip()
+        worker_env = {
+            **env,
+            "PATH": f"{worker_py.parent}:{env.get('PATH', '')}",
+            "VIRTUAL_ENV": str(venv_dir),
+            "SAM3D_SOURCE": str(source_path),
+            "CUDA_HOME": env.get("CUDA_HOME") or "/usr/local/cuda",
+            "MAX_JOBS": str(max(2, min(4, os.cpu_count() or 2))),
+            "TORCH_CUDA_ARCH_LIST": cuda_arch,
+            "LIDRA_SKIP_INIT": "true",
+        }
+        subprocess.run(["bash", str(SERVER_DIR / "deploy" / "setup_worker.sh")], env=worker_env, check=True)
+
+    if not config_path.is_file():
+        token = env.get("HF_TOKEN", "").strip().strip("'\"")
+        if not token:
+            raise RuntimeError(f"Set HF_TOKEN to download {model_id} into {model_dir}")
+        from huggingface_hub import snapshot_download
+
+        model_dir.mkdir(parents=True, exist_ok=True)
+        snapshot_download(repo_id=model_id, local_dir=str(model_dir), token=token, max_workers=1)
+        if not config_path.is_file():
+            raise RuntimeError(f"Downloaded {model_id} lacks {config_path}")
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Install server requirements and start the 3D World server."
-    )
-    parser.add_argument(
-        "--skip-install",
-        action="store_true",
-        help="Skip installing requirements.txt before starting the server.",
-    )
-    parser.add_argument(
-        "--env-file",
-        type=Path,
-        default=None,
-        help="Optional path to a .env file to load before starting main.py.",
-    )
+    parser = argparse.ArgumentParser(description="Install server dependencies, set up models, and start the server.")
+    parser.add_argument("--skip-install", action="store_true", help="Skip pip/model setup before starting main.py.")
+    parser.add_argument("--env-file", type=Path, default=None, help="Optional .env file to load before starting.")
     return parser.parse_args(argv)
 
 
@@ -45,19 +110,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     python = sys.executable
 
-    if not args.skip_install:
-        install_requirements(python, SERVER_DIR / "requirements.txt")
-
     env = os.environ.copy()
-    if args.env_file is not None:
-        env_path = args.env_file.expanduser().resolve()
-        if not env_path.is_file():
-            raise FileNotFoundError(f"Environment file not found: {env_path}")
-        from dotenv import dotenv_values
-
-        for key, value in dotenv_values(env_path).items():
+    env_file = args.env_file.expanduser().resolve() if args.env_file else SERVER_DIR / ".env"
+    if env_file.is_file():
+        for key, value in dotenv_values(env_file).items():
             if value is not None:
                 env.setdefault(key, value)
+
+    if not args.skip_install:
+        install_requirements(python, SERVER_DIR / "requirements.txt")
+        ensure_geometry_and_segmentation(python)
+        ensure_sam3d_worker(python, env)
 
     entry = SERVER_DIR / "main.py"
     if not entry.is_file():
@@ -65,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
 
     process = subprocess.Popen([python, str(entry)], cwd=SERVER_DIR, env=env)
 
-    def _forward_stop(signum, _frame):
+    def _forward_stop(_signum, _frame):
         if process.poll() is None:
             process.terminate()
 
