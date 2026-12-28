@@ -29,32 +29,24 @@ class VGGTAdapter(SceneReconstructor):
         ("images",), (), ("camera_xyz", "world_xyz", "pose", "intrinsics")
     )
 
-    def __init__(self, device, checkpoint, adapter_path=None, adapter_strength=1.0):
+    def __init__(self, device, checkpoint, adapter_source=None, cache_dir=None):
         from vggt.models.vggt import VGGT
 
         self.model = VGGT.from_pretrained(checkpoint).eval().to(device)
         self.adapter = None
-        self.adapter_strength = float(adapter_strength)
-        if adapter_path:
-            if not np.isfinite(self.adapter_strength) or self.adapter_strength < 0:
-                raise ValueError(
-                    "GEOMETRY_ADAPTER_STRENGTH must be a non-negative finite number"
-                )
+        if adapter_source:
             from crossview import load_crossview_adapter
 
             dim = self.model.aggregator.global_blocks[-1].attn.proj.in_features
-            self.adapter = load_crossview_adapter(adapter_path, dim, device)
+            self.adapter = load_crossview_adapter(
+                adapter_source, dim, device, cache_dir=cache_dir
+            )
 
     def __call__(self, images):
         self.capabilities.check(images=images)
         return [
             View(*view)
-            for view in _vggt_views(
-                self.model,
-                images,
-                adapter=self.adapter,
-                adapter_strength=self.adapter_strength,
-            )
+            for view in _vggt_views(self.model, images, adapter=self.adapter)
         ]
 
 
@@ -388,12 +380,7 @@ class Models:
         return self._use(self.object_loader)(image, **args)
 
 
-def _vggt_views(
-    model,
-    images: list[np.ndarray],
-    adapter=None,
-    adapter_strength: float = 1.0,
-):
+def _vggt_views(model, images: list[np.ndarray], adapter=None):
     """Recover camera and world point maps for all input views."""
     import torch
     from vggt.utils.pose_enc import pose_encoding_to_extri_intri
@@ -422,7 +409,7 @@ def _vggt_views(
                         int(model.aggregator.patch_start_idx),
                     ),
                     "pool_size": 4,
-                    "strength": float(adapter_strength),
+                    "strength": 1.0,
                 }
                 if any(getattr(layer, "gated", False) for layer in adapter):
                     from crossview import confidence_quality_map

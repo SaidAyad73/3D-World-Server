@@ -1,6 +1,9 @@
 """Cross-view attention adapter for frozen VGGT global transformer blocks."""
 
+import hashlib
+import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 import torch
 from torch import nn
@@ -129,11 +132,65 @@ def confidence_quality_map(
     return (maps[0] * maps[1]).sqrt()
 
 
-def load_crossview_adapter(path: str | Path, dim: int, device: str | torch.device) -> nn.ModuleList:
-    """Load a CrossViewAdapter checkpoint with strict architecture validation."""
-    checkpoint_path = Path(path).expanduser()
+_GDRIVE_FILE_RE = re.compile(r"/file/d/([A-Za-z0-9_-]+)|[?&]id=([A-Za-z0-9_-]+)")
+
+
+def _normalize_download_url(url: str) -> str:
+    """Convert Google Drive share links into direct download URLs."""
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    if host in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
+        match = _GDRIVE_FILE_RE.search(url)
+        if not match:
+            raise ValueError(f"Could not extract Google Drive file ID from URL: {url}")
+        file_id = match.group(1) or match.group(2)
+        return (
+            f"https://drive.usercontent.google.com/download"
+            f"?id={file_id}&export=download&confirm=t"
+        )
+    return url
+
+
+def resolve_adapter_path(source: str | Path, cache_dir: str | Path | None = None) -> Path:
+    """Return a local checkpoint path, downloading and caching if source is an HTTP(S) URL."""
+    text = str(source).strip()
+    if text.startswith(("http://", "https://")):
+        import httpx
+
+        target_dir = Path(cache_dir) if cache_dir else Path.home() / ".cache" / "3d_world"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        destination = target_dir / f"crossview_{digest}.pt"
+        if destination.is_file() and destination.stat().st_size > 0:
+            return destination
+
+        download_url = _normalize_download_url(text)
+        response = httpx.get(download_url, follow_redirects=True, timeout=120.0)
+        response.raise_for_status()
+        content_type = response.headers.get("content-type", "").lower()
+        if "text/html" in content_type or not response.content:
+            raise RuntimeError(
+                f"Adapter download did not return a checkpoint binary (content-type={content_type!r})"
+            )
+        tmp = destination.with_suffix(".pt.tmp")
+        tmp.write_bytes(response.content)
+        tmp.replace(destination)
+        return destination
+
+    checkpoint_path = Path(text).expanduser()
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Cross-view adapter checkpoint not found: {checkpoint_path}")
+    return checkpoint_path
+
+
+def load_crossview_adapter(
+    source: str | Path,
+    dim: int,
+    device: str | torch.device,
+    cache_dir: str | Path | None = None,
+) -> nn.ModuleList:
+    """Load a CrossViewAdapter checkpoint (local path or URL) with strict validation."""
+    checkpoint_path = resolve_adapter_path(source, cache_dir=cache_dir)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     state = checkpoint["state"] if isinstance(checkpoint, dict) and "state" in checkpoint else checkpoint
     if not isinstance(state, dict) or not state:

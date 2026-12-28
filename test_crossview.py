@@ -137,7 +137,7 @@ def test_vggt_views_hooks_standard_and_gated_and_cleans_up(monkeypatch):
 
     # Standard adapter -> single forward pass, hooks cleaned up
     std_adapter = nn.ModuleList([CrossViewAdapter(32, gated=False, rank=16, heads=4) for _ in range(2)])
-    views_std = _vggt_views(model, images, adapter=std_adapter, adapter_strength=1.0)
+    views_std = _vggt_views(model, images, adapter=std_adapter)
     assert len(views_std) == 2
     assert model.calls == 1
     assert all(not block._forward_hooks for block in model.aggregator.global_blocks)
@@ -145,7 +145,44 @@ def test_vggt_views_hooks_standard_and_gated_and_cleans_up(monkeypatch):
     # Gated adapter -> two forward passes (base quality + hooked), hooks cleaned up
     model.calls = 0
     gated_adapter = nn.ModuleList([CrossViewAdapter(32, gated=True, rank=16, heads=4) for _ in range(2)])
-    views_gated = _vggt_views(model, images, adapter=gated_adapter, adapter_strength=0.25)
+    views_gated = _vggt_views(model, images, adapter=gated_adapter)
     assert len(views_gated) == 2
     assert model.calls == 2
     assert all(not block._forward_hooks for block in model.aggregator.global_blocks)
+
+
+def test_gdrive_adapter_download_and_caching(tmp_path, monkeypatch):
+    import httpx
+    from crossview import _normalize_download_url, resolve_adapter_path
+
+    share_url = "https://drive.google.com/file/d/abc123_XYZ-9/view?usp=sharing"
+    assert (
+        _normalize_download_url(share_url)
+        == "https://drive.usercontent.google.com/download?id=abc123_XYZ-9&export=download&confirm=t"
+    )
+
+    calls = []
+
+    class _FakeResp:
+        def __init__(self, content, content_type):
+            self.content = content
+            self.headers = {"content-type": content_type}
+
+        def raise_for_status(self):
+            return None
+
+    def fake_get(url, follow_redirects=True, timeout=120.0):
+        calls.append(url)
+        return _FakeResp(b"fake-pt-bytes", "application/octet-stream")
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    first = resolve_adapter_path(share_url, cache_dir=tmp_path)
+    second = resolve_adapter_path(share_url, cache_dir=tmp_path)
+    assert first == second
+    assert first.read_bytes() == b"fake-pt-bytes"
+    assert len(calls) == 1
+
+    # HTML response (e.g. private Drive link) must fail loudly
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _FakeResp(b"<html>denied</html>", "text/html"))
+    with pytest.raises(RuntimeError, match="checkpoint binary"):
+        resolve_adapter_path("https://drive.google.com/file/d/other999/view", cache_dir=tmp_path)
