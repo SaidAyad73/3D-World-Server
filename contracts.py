@@ -7,9 +7,11 @@ from typing import Annotated, NamedTuple
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
+Positive = Annotated[float, Field(gt=0)]
+
 
 class ModelResourceError(RuntimeError):
-    """An actionable, publishable model memory diagnostics message."""
+    """Actionable, publishable model memory diagnostics message."""
 
 
 @dataclass(frozen=True)
@@ -21,18 +23,14 @@ class Capabilities:
 
     def __post_init__(self):
         if set(self.required) & set(self.optional) or not self.outputs:
-            raise ValueError(
-                "Declare disjoint input requirements and at least one output"
-            )
+            raise ValueError("Declare disjoint input requirements and at least one output")
         if self.max_views is not None and self.max_views < 1:
             raise ValueError("max_views must be positive")
 
-    def accepts(self, name):
-        """An unlisted input is unsupported."""
+    def accepts(self, name: str) -> bool:
         return name in self.required or name in self.optional
 
     def check(self, **values):
-        """Check presence without treating zeros or NumPy arrays as booleans."""
         for name in self.required:
             if values.get(name) is None:
                 raise ValueError(f"Missing required input: {name}")
@@ -42,8 +40,6 @@ class Capabilities:
 
 
 class View(NamedTuple):
-    """Pixel-aligned points, camera-to-world pose and source calibration."""
-
     world: np.ndarray
     camera: np.ndarray
     pose: np.ndarray
@@ -51,54 +47,22 @@ class View(NamedTuple):
     units: str = "relative"
 
     @property
-    def valid(self):
-        return (
-            np.isfinite(self.world).all(-1)
-            & np.isfinite(self.camera).all(-1)
-            & (self.camera[..., 2] > 0)
-        )
+    def valid(self) -> np.ndarray:
+        return np.isfinite(self.world).all(-1) & np.isfinite(self.camera).all(-1) & (self.camera[..., 2] > 0)
 
 
-class SceneReconstructor(ABC):
+class _StageAdapter(ABC):
     capabilities: Capabilities
 
     @abstractmethod
-    def __call__(self, images: list[np.ndarray]) -> list[View]:
-        """Estimate geometry in one shared coordinate system."""
+    def __call__(self, *args, **kwargs): ...
 
 
-class ObjectSegmenter(ABC):
-    capabilities: Capabilities
-
-    @abstractmethod
-    def __call__(
-        self, image, points=None, box=None, prior=None, text=None
-    ) -> list[np.ndarray]:
-        """Return aligned boolean masks for the source frame."""
-
-
-class SceneAnalyzer(ABC):
-    capabilities: Capabilities
-
-    @abstractmethod
-    def __call__(self, image: np.ndarray) -> list[str]:
-        """Propose distinct reconstructable object phrases for the source frame."""
-
-
-class ObjectReconstructor(ABC):
-    capabilities: Capabilities
-
-    @abstractmethod
-    def __call__(self, image, mask=None, camera_xyz=None) -> bytes:
-        """Return GLB bytes with pose baked into OpenCV camera space in input units."""
-
-
-class PhysicsEstimator(ABC):
-    capabilities: Capabilities
-
-    @abstractmethod
-    def __call__(self, label, size, units="relative", material="unknown") -> dict:
-        """Estimate the supported components from object evidence."""
+class SceneReconstructor(_StageAdapter): pass
+class ObjectSegmenter(_StageAdapter): pass
+class SceneAnalyzer(_StageAdapter): pass
+class ObjectReconstructor(_StageAdapter): pass
+class PhysicsEstimator(_StageAdapter): pass
 
 
 class Candidate(BaseModel):
@@ -110,9 +74,6 @@ class Candidate(BaseModel):
 
 class Selection(BaseModel):
     objects: list[Candidate] = Field(min_length=1)
-
-
-Positive = Annotated[float, Field(gt=0)]
 
 
 class Estimate(BaseModel):
