@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 from dotenv import dotenv_values
@@ -17,6 +19,10 @@ SERVER_DIR = Path(__file__).resolve().parent
 SAM3D_REPO_URL = "https://github.com/facebookresearch/sam-3d-objects.git"
 SAM3D_PINNED_REV = "f91db411c50efee93d8db7aeb323885650f6f722"
 VGGT_SPEC = "vggt @ git+https://github.com/facebookresearch/vggt.git@a288dd0f14786c93483e45524328726ab7b1b4ce"
+PYTORCH3D_WHEEL_URL = (
+    "https://github.com/MiroPsota/torch_packages_builder/releases/download/"
+    "pytorch3d-0.7.8/pytorch3d-0.7.8%2Bpt2.5.1cu121-cp311-cp311-linux_x86_64.whl"
+)
 
 
 def install_requirements(python: str, requirements: Path) -> None:
@@ -85,6 +91,21 @@ def ensure_sam3d_worker(python: str, env: dict[str, str]) -> None:
             "TORCH_CUDA_ARCH_LIST": cuda_arch,
             "LIDRA_SKIP_INIT": "true",
         }
+        if not worker_env.get("PYTORCH3D_WHEEL"):
+            wheel_url = env.get("PYTORCH3D_WHEEL_URL", PYTORCH3D_WHEEL_URL).strip()
+            wheel_dir = venv_dir.parent / "sam3d_wheels"
+            wheel_dir.mkdir(parents=True, exist_ok=True)
+            wheel_name = wheel_url.rsplit("/", 1)[-1].replace("%2B", "+")
+            wheel_path = wheel_dir / wheel_name
+            if not wheel_path.is_file():
+                urllib.request.urlretrieve(wheel_url, str(wheel_path))
+            with wheel_path.open("rb") as fh:
+                actual_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+            expected_sha = env.get("PYTORCH3D_WHEEL_SHA256", "").strip().lower()
+            if expected_sha and actual_sha != expected_sha:
+                raise RuntimeError(f"PyTorch3D wheel SHA-256 mismatch: {actual_sha} != {expected_sha}")
+            worker_env["PYTORCH3D_WHEEL"] = str(wheel_path)
+            worker_env["PYTORCH3D_WHEEL_SHA256"] = actual_sha
         subprocess.run(["bash", str(SERVER_DIR / "deploy" / "setup_worker.sh")], env=worker_env, check=True)
 
     if not config_path.is_file():
