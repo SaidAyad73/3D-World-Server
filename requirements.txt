@@ -9,3 +9,5 @@ trimesh>=4.5
 opencv-python-headless>=4.10
 python-dotenv>=1
 jsonschema>=4.22
+mediapipe
+websockets
