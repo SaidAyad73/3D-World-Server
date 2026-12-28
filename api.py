@@ -47,7 +47,7 @@ def create_app(core: Pipeline, token: str, origin: str, limit: int):
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[origin],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "ngrok-skip-browser-warning"],
         allow_methods=["GET", "POST", "PUT"],
     )
 
