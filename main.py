@@ -26,9 +26,18 @@ def default_models():
     layout_postprocess = (
         os.environ.get("OBJECT_LAYOUT_POSTPROCESS", "false").strip().lower() == "true"
     )
+    geometry_adapter_path = os.environ.get("GEOMETRY_ADAPTER_PATH", "").strip() or None
+    geometry_adapter_strength = float(
+        os.environ.get("GEOMETRY_ADAPTER_STRENGTH", "1.0").strip() or "1.0"
+    )
     return Models(
         required("MODEL_DEVICE"),
-        partial(VGGTAdapter, checkpoint=required("GEOMETRY_MODEL")),
+        partial(
+            VGGTAdapter,
+            checkpoint=required("GEOMETRY_MODEL"),
+            adapter_path=geometry_adapter_path,
+            adapter_strength=geometry_adapter_strength,
+        ),
         partial(
             Sam3,
             checkpoint=required("SEGMENTATION_MODEL"),

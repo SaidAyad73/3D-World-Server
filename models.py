@@ -29,14 +29,33 @@ class VGGTAdapter(SceneReconstructor):
         ("images",), (), ("camera_xyz", "world_xyz", "pose", "intrinsics")
     )
 
-    def __init__(self, device, checkpoint):
+    def __init__(self, device, checkpoint, adapter_path=None, adapter_strength=1.0):
         from vggt.models.vggt import VGGT
 
         self.model = VGGT.from_pretrained(checkpoint).eval().to(device)
+        self.adapter = None
+        self.adapter_strength = float(adapter_strength)
+        if adapter_path:
+            if not np.isfinite(self.adapter_strength) or self.adapter_strength < 0:
+                raise ValueError(
+                    "GEOMETRY_ADAPTER_STRENGTH must be a non-negative finite number"
+                )
+            from crossview import load_crossview_adapter
+
+            dim = self.model.aggregator.global_blocks[-1].attn.proj.in_features
+            self.adapter = load_crossview_adapter(adapter_path, dim, device)
 
     def __call__(self, images):
         self.capabilities.check(images=images)
-        return [View(*view) for view in _vggt_views(self.model, images)]
+        return [
+            View(*view)
+            for view in _vggt_views(
+                self.model,
+                images,
+                adapter=self.adapter,
+                adapter_strength=self.adapter_strength,
+            )
+        ]
 
 
 class Sam3DAdapter(ObjectReconstructor):
@@ -369,7 +388,12 @@ class Models:
         return self._use(self.object_loader)(image, **args)
 
 
-def _vggt_views(model, images: list[np.ndarray]):
+def _vggt_views(
+    model,
+    images: list[np.ndarray],
+    adapter=None,
+    adapter_strength: float = 1.0,
+):
     """Recover camera and world point maps for all input views."""
     import torch
     from vggt.utils.pose_enc import pose_encoding_to_extri_intri
@@ -386,8 +410,40 @@ def _vggt_views(model, images: list[np.ndarray]):
             if use_cuda and torch.cuda.is_bf16_supported()
             else torch.float16
         )
-        with torch.autocast("cuda", enabled=use_cuda, dtype=dtype):
-            result = model(batch)
+        handles = []
+        try:
+            if adapter is not None and len(images) >= 2:
+                height, width = batch.shape[-2:]
+                context = {
+                    "shape": (
+                        len(images),
+                        height // 14,
+                        width // 14,
+                        int(model.aggregator.patch_start_idx),
+                    ),
+                    "pool_size": 4,
+                    "strength": float(adapter_strength),
+                }
+                if any(getattr(layer, "gated", False) for layer in adapter):
+                    from crossview import confidence_quality_map
+
+                    with torch.autocast("cuda", enabled=use_cuda, dtype=dtype):
+                        base = model(batch)
+                    context["quality"] = confidence_quality_map(base, height, width)
+                blocks = model.aggregator.global_blocks[-len(adapter) :]
+                for block, layer in zip(blocks, adapter, strict=True):
+                    handles.append(
+                        block.register_forward_hook(
+                            lambda _block, _args, output, layer=layer: layer(
+                                output, context
+                            )
+                        )
+                    )
+            with torch.autocast("cuda", enabled=use_cuda, dtype=dtype):
+                result = model(batch)
+        finally:
+            for handle in handles:
+                handle.remove()
         extrinsics, intrinsics = pose_encoding_to_extri_intri(
             result["pose_enc"].float(), batch.shape[-2:]
         )
