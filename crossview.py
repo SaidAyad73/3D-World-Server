@@ -37,6 +37,7 @@ class CrossViewAdapter(nn.Module):
         self.cover = nn.Parameter(torch.tensor(0.0))
 
     def forward(self, tokens: torch.Tensor, ctx: dict) -> torch.Tensor:
+        """Apply pooled cross-view residual attention across views with optional confidence gating."""
         pool_size = int(ctx.get("pool_size", 4))
         views, gh, gw, special = ctx["shape"]
         batch_size, total_tokens, dim = tokens.shape

@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 
 @contextmanager
 def running(args, **kwargs):
+    """Launch a subprocess and ensure it is terminated and reaped when exiting the context."""
     process = subprocess.Popen(args, **kwargs)
     try:
         yield process
@@ -25,6 +26,7 @@ def running(args, **kwargs):
 
 
 def wait_ready(url, process, seconds):
+    """Poll the authenticated /health endpoint until it returns a version or the deadline expires."""
     deadline = time.monotonic() + seconds
     headers = {"Authorization": "Bearer " + os.environ["SESSION_TOKEN"]}
     while time.monotonic() < deadline:
@@ -42,6 +44,7 @@ def wait_ready(url, process, seconds):
 
 
 def launch():
+    """Start the loopback server and a Cloudflare Quick Tunnel, waiting for health checks on both."""
     load_dotenv(Path.cwd() / ".env")
     seconds = float(os.environ["LAUNCH_TIMEOUT_SECONDS"])
     host = os.environ["HOST"]

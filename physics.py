@@ -53,12 +53,14 @@ def default_physics_from_schema(schema) -> dict:
 
 
 def _make_client(base: str, key: str, timeout: float) -> OpenAI:
+    """Validate timeout and construct an OpenAI-compatible HTTP client."""
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("LLM timeout must be finite and positive")
     return OpenAI(base_url=base.rstrip("/"), api_key=key, timeout=timeout)
 
 
 def _chat_json(client: OpenAI, model: str, system: str, user_content):
+    """Request a chat completion, strip optional markdown code fences, and parse JSON."""
     resp = client.chat.completions.create(
         model=model,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user_content}],
@@ -71,6 +73,8 @@ def _chat_json(client: OpenAI, model: str, system: str, user_content):
 
 
 class DefaultPhysics(PhysicsEstimator):
+    """Physics estimator returning deep copies of defaults declared in the client JSON schema."""
+
     capabilities = Capabilities(("label", "size"), ("units", "material"), ("physics",))
 
     def __init__(self, schema):
@@ -84,6 +88,8 @@ class DefaultPhysics(PhysicsEstimator):
 
 
 class Physics(PhysicsEstimator):
+    """Physics estimator that queries an OpenAI-compatible LLM and validates against the client schema."""
+
     capabilities = Capabilities(("label", "size"), ("units", "material"), ("physics",))
 
     def __init__(self, base, key, model, timeout, schema):
@@ -103,6 +109,8 @@ class Physics(PhysicsEstimator):
 
 
 class VisionSceneAnalyzer(SceneAnalyzer):
+    """Scene analyzer that extracts distinct reconstructable object phrases via a vision-language model."""
+
     capabilities = Capabilities(("image",), (), ("phrases",))
 
     def __init__(self, base, key, model, timeout):

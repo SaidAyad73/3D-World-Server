@@ -16,11 +16,13 @@ _OPENCV_TO_SAM3D = np.array([-1, -1, 1], dtype=np.float32)
 
 
 def _module_bytes(module) -> int:
+    """Return the combined byte size of a module's parameters and buffers."""
     return sum(t.numel() * t.element_size() for t in (*module.parameters(), *module.buffers()))
 
 
 @contextmanager
 def _budget(cuda, budget_mib: int, stage, on_error=None):
+    """Temporarily cap CUDA process memory fraction and map OOM errors to ModelResourceError."""
     _, total = cuda.mem_get_info()
     if not 0 < budget_mib <= total / _MIB:
         raise ValueError(f"OBJECT_VRAM_MIB must be positive and at most {total // _MIB}")
@@ -48,6 +50,7 @@ def _budget(cuda, budget_mib: int, stage, on_error=None):
 
 
 def _page_weights(pipeline, torch, budget_mib=None, headroom_mib=None):
+    """Attach forward hooks that page SAM 3D submodules between CPU and CUDA with LRU eviction."""
     resident, footprints = [], {}
     budget_bytes = budget_mib * _MIB if budget_mib is not None else None
     headroom_bytes = (headroom_mib if headroom_mib is not None else max(2048, int(budget_mib * 0.25))) * _MIB if budget_mib is not None else 0
@@ -109,6 +112,7 @@ def _page_weights(pipeline, torch, budget_mib=None, headroom_mib=None):
 
 
 def _load(config_path: Path, torch, budget_mib=None):
+    """Instantiate InferencePipelinePointMap on CPU with FP32 sparse layers, gsplat baking, and paging."""
     os.environ.setdefault("SPCONV_ALGO", "native")
     from hydra.utils import instantiate
     from omegaconf import DictConfig, ListConfig, OmegaConf
@@ -168,6 +172,7 @@ def _load(config_path: Path, torch, budget_mib=None):
 
 
 def _object_pipeline(device, config, budget_mib, texture_mode="baked", layout_postprocess=False):
+    """Validate CUDA/BF16 support, load the paged SAM 3D pipeline, and return a reconstruction callable."""
     import torch
 
     if texture_mode not in ("baked", "vertex"):
@@ -193,12 +198,14 @@ def _object_pipeline(device, config, budget_mib, texture_mode="baked", layout_po
 
 
 def _sam3d_pointmap(image, mask, camera_xyz) -> np.ndarray:
+    """Validate inputs and convert OpenCV camera XYZ coordinates into SAM 3D coordinates."""
     if camera_xyz.shape != image.shape or camera_xyz.dtype.kind != "f" or mask.shape != image.shape[:2] or not mask.any():
         raise ValueError("Object reconstruction needs aligned RGB, floating XYZ and a nonempty mask")
     return np.asarray(camera_xyz, dtype=np.float32) * _OPENCV_TO_SAM3D
 
 
 def _reconstruct(pipeline, image, mask, camera_xyz, texture_mode="baked", layout_postprocess=False) -> bytes:
+    """Run SAM 3D on a masked RGBA frame, transform vertices to camera space, and export GLB bytes."""
     import torch
     from sam3d_objects.utils.visualization import SceneVisualizer
 

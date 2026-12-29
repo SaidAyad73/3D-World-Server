@@ -116,6 +116,7 @@ def clean_nested_masks(view, masks):
 
 
 def _basis(views) -> np.ndarray:
+    """Compute an orthonormal (right, up, forward) basis aligned with camera poses and horizontal surfaces."""
     up = -np.mean([pose[:3, 1] for _, _, pose in (v[:3] for v in views)], axis=0)
     if not np.isfinite(up).all() or np.linalg.norm(up) < 1e-6:
         raise ValueError("Camera poses do not define a consistent up direction")
@@ -159,6 +160,7 @@ def _obb_extents(mesh_or_scene, fallback_size) -> np.ndarray:
 
 
 def _place(view, mask, glb, basis, key):
+    """Load an object GLB, transform it into the scene basis, and return its centered mesh, center, and extents."""
     points = _sample(_points(view, mask), 4096) @ basis.T
     if len(points) < 3 or _span(points) <= 0:
         raise ValueError(f"{key}: insufficient depth under the selected mask")
@@ -176,6 +178,7 @@ def _place(view, mask, glb, basis, key):
 
 
 def _ray_mesh_hits(geom: trimesh.Trimesh, origins: np.ndarray, dirs: np.ndarray, multiple_hits: bool = False):
+    """Intersect rays with a triangle mesh using slab culling and Moller-Trumbore intersection."""
     if not len(origins) or not len(geom.faces):
         return np.zeros((0, 3), dtype=float), np.zeros(0, dtype=int)
     tris = np.asarray(geom.triangles, dtype=np.float64)
@@ -227,6 +230,7 @@ def _ray_mesh_hits(geom: trimesh.Trimesh, origins: np.ndarray, dirs: np.ndarray,
 
 
 def _masked_ray_depth_metrics(item, world_to_cam, geom):
+    """Compare observed masked camera depths against predicted mesh ray-hit depths."""
     if (mask := item["mask"]) is None:
         return None
     cam_xyz = item["view"][1]
@@ -261,6 +265,7 @@ def _masked_ray_depth_metrics(item, world_to_cam, geom):
 
 
 def _mesh_contains_points(geom: trimesh.Trimesh, pts: np.ndarray) -> np.ndarray:
+    """Test point containment using odd-even ray parity voting along all three axes."""
     if not len(pts):
         return np.zeros(0, dtype=bool)
     votes = np.zeros(len(pts), dtype=int)
@@ -271,6 +276,7 @@ def _mesh_contains_points(geom: trimesh.Trimesh, pts: np.ndarray) -> np.ndarray:
 
 
 def _pair_penetration(geom_a: trimesh.Trimesh, geom_b: trimesh.Trimesh) -> dict | None:
+    """Estimate mutual vertex containment and vertical AABB overlap between two meshes."""
     lo, hi = np.maximum(geom_a.bounds[0], geom_b.bounds[0]), np.minimum(geom_a.bounds[1], geom_b.bounds[1])
     if np.any(lo >= hi):
         return None
@@ -293,6 +299,7 @@ def _world_geom(item) -> trimesh.Trimesh:
 
 
 def _audit_items(items, basis, floor_shift: float = 0.0) -> dict:
+    """Record per-object depth alignment, occlusion links, and pairwise mesh penetrations."""
     geoms = [_world_geom(it) for it in items]
     overlaps = [
         {"a": items[i]["id"], "b": items[j]["id"], **pen}
@@ -337,6 +344,7 @@ def _audit_items(items, basis, floor_shift: float = 0.0) -> dict:
 
 
 def _apply_radial_depth_alignment(items, basis) -> list:
+    """Rescale objects radially from their camera origin when doing so improves masked depth error."""
     applied, pose_basis = [], np.eye(4)
     pose_basis[:3, :3] = basis
     for item in items:
@@ -365,6 +373,7 @@ def _apply_radial_depth_alignment(items, basis) -> list:
 
 
 def _support_surface_y(support_geom: trimesh.Trimesh, t_lo: np.ndarray, t_hi: np.ndarray):
+    """Estimate a supporting surface height below an object's XZ footprint via downward ray casting."""
     w, h, d = np.maximum(1e-5, t_hi - t_lo)
     gx, gz = np.meshgrid(np.linspace(t_lo[0] + 0.15 * w, t_hi[0] - 0.15 * w, 7), np.linspace(t_lo[2] + 0.15 * d, t_hi[2] - 0.15 * d, 7))
     start_y = max(float(t_hi[1]), float(support_geom.bounds[1][1])) + 0.1 * h + 1e-3
@@ -377,6 +386,7 @@ def _support_surface_y(support_geom: trimesh.Trimesh, t_lo: np.ndarray, t_hi: np
 
 
 def _resolve_contacts(items, scene_scale: float) -> list:
+    """Settle objects onto supports or the floor and push apart laterally interpenetrating pairs."""
     eps, adjustments = max(1e-4, 1e-3 * scene_scale), []
     bounds_of = lambda it: (it["center"] - it["size"] / 2, it["center"] + it["size"] / 2)
     xz_area = lambda it: float(it["size"][0] * it["size"][2])

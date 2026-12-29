@@ -12,6 +12,7 @@ from contracts import Capabilities, ObjectReconstructor, ObjectSegmenter, SceneR
 
 
 def required(name: str) -> str:
+    """Return a stripped non-empty environment variable or raise RuntimeError."""
     value = os.environ.get(name, "").strip()
     if not value:
         raise RuntimeError(f"Configure {name} before using this model")
@@ -19,6 +20,8 @@ def required(name: str) -> str:
 
 
 class VGGTAdapter(SceneReconstructor):
+    """VGGT multi-view geometry reconstruction adapter with optional cross-view attention."""
+
     capabilities = Capabilities(("images",), (), ("camera_xyz", "world_xyz", "pose", "intrinsics"))
 
     def __init__(self, device, checkpoint, adapter_source=None, cache_dir=None):
@@ -38,6 +41,8 @@ class VGGTAdapter(SceneReconstructor):
 
 
 class Sam3DAdapter(ObjectReconstructor):
+    """SAM 3D single-object mesh reconstruction adapter running in-process or in an isolated worker."""
+
     capabilities = Capabilities(("image", "mask", "camera_xyz"), (), ("glb",), 1)
 
     def __init__(self, device, config, budget_mib, python=None, texture_mode="baked", layout_postprocess=False):
@@ -55,16 +60,19 @@ class Sam3DAdapter(ObjectReconstructor):
         return self.predict(image, mask, camera_xyz)
 
     def close(self):
+        """Release the underlying reconstruction worker if it defines a close hook."""
         if callable(close_fn := getattr(self.predict, "close", None)):
             close_fn()
 
 
 def grid_points(height: int, width: int, side: int) -> list:
+    """Generate an evenly spaced side-by-side grid of single positive point prompts."""
     y, x = np.indices((side, side))
     return [[[(i + 0.5) * width / side, (j + 0.5) * height / side]] for i, j in zip(x.flat, y.flat)]
 
 
 def proposals(masks, scores, confidence: float, overlap: float) -> list:
+    """Filter non-empty masks by score threshold and apply greedy IoU suppression."""
     kept = []
     for idx in np.argsort(-scores):
         m = masks[idx]
@@ -74,6 +82,8 @@ def proposals(masks, scores, confidence: float, overlap: float) -> list:
 
 
 class Sam3(ObjectSegmenter):
+    """SAM 3 adapter supporting automatic grid, spatial point/box/prior, and text-prompted segmentation."""
+
     capabilities = Capabilities(("image",), ("points", "box", "prior", "text"), ("masks", "automatic"), 1)
 
     def __init__(self, device, checkpoint, side, confidence, overlap):
@@ -100,6 +110,7 @@ class Sam3(ObjectSegmenter):
             self.model = Sam3TrackerModel.from_pretrained(self.checkpoint).eval().to(self.device)
 
     def close(self):
+        """Drop references to loaded SAM 3 tracker and text models."""
         self.model = self.processor = self.text_model = self.text_processor = None
 
     def __call__(self, image, points=None, box=None, prior=None, text=None):
@@ -151,6 +162,7 @@ class Sam3(ObjectSegmenter):
 
 
 def _pad(image: np.ndarray, side: int):
+    """Aspect-preserving resize and center pad of an RGB image onto a square white canvas."""
     frame = Image.fromarray(image)
     ratio = side / max(frame.size)
     w, h = (max(1, round(v * ratio)) for v in frame.size)
@@ -161,6 +173,7 @@ def _pad(image: np.ndarray, side: int):
 
 
 def _unproject(image: np.ndarray, crop, depth: np.ndarray, intrinsic: np.ndarray, extrinsic: np.ndarray):
+    """Resize predicted depth to image coordinates and unproject camera/world XYZ and intrinsics."""
     h, w = image.shape[:2]
     left, top, cw, ch = crop
     depth = np.asarray(Image.fromarray(depth[top : top + ch, left : left + cw]).resize((w, h), Image.Resampling.BILINEAR))
@@ -190,9 +203,11 @@ class Models:
         self._loader = self._model = None
 
     def describe(self) -> dict:
+        """Return serialized capability metadata for each configured model stage."""
         return {name: asdict(cap) for name, cap in self.stages.items()}
 
     def release(self):
+        """Close and unload the currently resident model and clear CUDA caches if active."""
         if self._model is not None:
             torch = sys.modules.get("torch")
             if callable(close_fn := getattr(self._model, "close", None)):
@@ -212,11 +227,13 @@ class Models:
         return self._model
 
     def geometry(self, images):
+        """Run the geometry reconstruction stage on the supplied RGB images."""
         if (cap := self.stages.get("geometry")) and cap.max_views and len(images) > cap.max_views:
             raise ValueError("Too many views for geometry adapter")
         return self._use(self.geometry_loader)(images)
 
     def segment(self, image, points, box, prior, text=None):
+        """Run the segmentation stage with optional spatial or text prompts."""
         if (cap := self.stages.get("segmentation")) is None:
             raise ValueError("Segmentation disabled")
         prompts = {k: v for k, v in {"points": points or None, "box": box, "prior": prior, "text": text}.items() if v is not None}
@@ -226,6 +243,7 @@ class Models:
         return self._use(self.segment_loader)(image, **prompts)
 
     def object(self, image, mask, camera_xyz):
+        """Run the object reconstruction stage with inputs accepted by the active adapter."""
         if (cap := self.stages.get("objects")) is None:
             raise ValueError("Object reconstruction disabled")
         args = {k: v for k, v in {"mask": mask, "camera_xyz": camera_xyz}.items() if cap.accepts(k) and v is not None}
@@ -233,6 +251,7 @@ class Models:
 
 
 def _vggt_views(model, images: list[np.ndarray], adapter=None):
+    """Run batched VGGT inference with optional cross-view adapter hooks and unproject each view."""
     import torch
     from vggt.utils.pose_enc import pose_encoding_to_extri_intri
 

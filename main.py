@@ -13,6 +13,7 @@ from pipeline import Pipeline
 
 
 def default_models():
+    """Construct the model adapter bundle from required environment configuration."""
     side, conf, iou = int(required("MASK_GRID_SIDE")), float(required("MASK_MIN_SCORE")), float(required("MASK_DUPLICATE_IOU"))
     if side < 1 or not 0 <= conf <= 1 or not 0 < iou <= 1:
         raise ValueError("Set a positive grid size, score in [0,1] and IoU in (0,1]")
@@ -32,6 +33,7 @@ def default_models():
 
 
 def default_physics():
+    """Construct either the schema-default or OpenAI-compatible physics estimator from environment config."""
     schema = component_schema(required("CLIENT_CONTRACT"))
     provider = os.environ.get("PHYSICS_PROVIDER", "").strip().lower()
     base = os.environ.get("OPENAI_BASE_URL", "").strip()
@@ -41,12 +43,14 @@ def default_physics():
 
 
 def default_analyzer():
+    """Construct the VLM scene analyzer when guided segmentation mode is enabled."""
     if os.environ.get("SEGMENTATION_MODE", "auto").strip().lower() != "guided":
         return None
     return VisionSceneAnalyzer(required("OPENAI_BASE_URL"), required("OPENAI_API_KEY"), required("OPENAI_MODEL"), float(required("LLM_TIMEOUT_SECONDS")))
 
 
 def build(models_factory=default_models, physics_factory=default_physics, analyzer_factory=default_analyzer):
+    """Load environment configuration, assemble the pipeline, and return the FastAPI app."""
     load_dotenv()
     max_frames = int(required("MAX_FRAMES"))
     if max_frames < 1:

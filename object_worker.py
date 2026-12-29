@@ -20,6 +20,7 @@ _LOG = logging.getLogger(__name__)
 
 
 def _sanitized_env(executable: Path) -> dict[str, str]:
+    """Copy the current environment with parent Python paths and secrets removed."""
     env = os.environ.copy()
     for key in ("PYTHONHOME", "PYTHONPATH", "OPENAI_API_KEY", "SESSION_TOKEN", "HF_TOKEN"):
         env.pop(key, None)
@@ -29,6 +30,7 @@ def _sanitized_env(executable: Path) -> dict[str, str]:
 
 
 def _frame_digest(image: np.ndarray, camera_xyz: np.ndarray) -> str:
+    """Compute a SHA-256 digest of an image and its camera XYZ array for cache reuse."""
     h = hashlib.sha256(repr((image.shape, str(image.dtype), camera_xyz.shape, str(camera_xyz.dtype))).encode())
     h.update(np.ascontiguousarray(image).tobytes())
     h.update(np.ascontiguousarray(camera_xyz).tobytes())
@@ -87,11 +89,13 @@ class PersistentObjectWorker:
                         pass
 
     def close(self):
+        """Gracefully shut down the child worker process if it is running."""
         with self._lock:
             self._closed = True
             self._terminate()
 
     def __call__(self, image, mask, camera_xyz) -> bytes:
+        """Reconstruct a masked object into GLB bytes, reusing cached per-frame arrays when unchanged."""
         with self._lock:
             self._closed = False
             if self._process is None or self._process.poll() is not None:
@@ -127,6 +131,7 @@ class PersistentObjectWorker:
 
 
 def external_objects(device, config, budget_mib, python, texture_mode="baked", layout_postprocess=False):
+    """Validate interpreter and config paths and return a persistent isolated object worker."""
     executable = Path(python).expanduser().absolute()
     if not executable.is_file():
         raise FileNotFoundError(f"Missing object worker interpreter: {executable}")
@@ -134,6 +139,7 @@ def external_objects(device, config, budget_mib, python, texture_mode="baked", l
 
 
 def _serve(device, config, budget_mib, texture_mode, layout_postprocess):
+    """Run the JSON-lines stdin/stdout server loop inside the isolated SAM 3D worker process."""
     if cuda_home := os.environ.get("CUDA_HOME"):
         headers = Path(cuda_home) / "targets/x86_64-linux/include"
         if (headers / "cuda_runtime_api.h").is_file():

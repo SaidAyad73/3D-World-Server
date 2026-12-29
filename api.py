@@ -17,6 +17,7 @@ from pipeline import Pipeline, rgb
 
 
 def create_app(core: Pipeline, token: str, origin: str, limit: int):
+    """Build the FastAPI app with bearer auth, upload limits, CORS, and a serial worker pool."""
     if not token or not origin or limit <= 0:
         raise ValueError("Set session token, client origin and upload limit")
     pool = ThreadPoolExecutor(max_workers=1)

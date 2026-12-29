@@ -16,11 +16,13 @@ from physics import validate_components
 
 
 def rgb(data: bytes) -> np.ndarray:
+    """Decode raw image bytes into an EXIF-oriented RGB NumPy array."""
     with Image.open(BytesIO(data)) as frame:
         return np.array(ImageOps.exif_transpose(frame).convert("RGB"))
 
 
 def video_frames(path, limit: int):
+    """Yield up to limit evenly spaced RGB frames decoded from a video file."""
     stream = cv2.VideoCapture(str(path))
     try:
         count = int(stream.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -37,6 +39,8 @@ def video_frames(path, limit: int):
 
 
 class Job:
+    """Tracks execution state, artifact paths, masks, and scene manifest for one pipeline job."""
+
     def __init__(self, root: Path, revision: str):
         self.id = uuid4().hex
         self.dir = root / self.id
@@ -49,6 +53,7 @@ class Job:
         self.scene = None
 
     def save(self, name: str, data) -> str:
+        """Persist bytes, PNG image, or NumPy array under the job directory and return its reference."""
         path = self.dir / name
         if isinstance(data, bytes):
             path.write_bytes(data)
@@ -60,6 +65,7 @@ class Job:
         return f"{self.id}/{name}"
 
     def mask(self, frame: str, data: np.ndarray, label: str = "unknown") -> dict:
+        """Save a non-empty binary mask PNG tied to frame and return a candidate descriptor."""
         if not data.any():
             raise ValueError("Mask is empty")
         ref = self.save(f"{uuid4().hex}.png", data.astype("uint8") * 255)
@@ -67,10 +73,13 @@ class Job:
         return {"id": uuid4().hex, "frame": frame, "mask": ref, "label": label}
 
     def ready(self, result: dict):
+        """Mark the job as ready with the supplied result payload."""
         self.info.update(result=result, status="ready")
 
 
 class Pipeline:
+    """Coordinates geometry, segmentation, object reconstruction, assembly, and physics jobs."""
+
     def __init__(
         self, root, models, physics: PhysicsEstimator, revision: str, max_frames: int,
         scene_analyzer: SceneAnalyzer | None = None, segmentation_mode: str = "auto",
@@ -81,11 +90,13 @@ class Pipeline:
         self.jobs: dict[str, Job] = {}
 
     def new(self) -> Job:
+        """Create, register, and return a new job scoped to the pipeline data directory."""
         j = Job(self.root, self.revision)
         self.jobs[j.id] = j
         return j
 
     def artifact(self, ref: str) -> Path:
+        """Validate a '<job_id>/<filename>' artifact reference and return its local path."""
         if not re.fullmatch(r"[a-f0-9]{32}/[a-zA-Z0-9_-]+[.](png|npy|glb|json)", ref):
             raise ValueError("Invalid artifact reference")
         key, name = ref.split("/")
@@ -94,21 +105,25 @@ class Pipeline:
         return self.jobs[key].dir / name
 
     def image(self, ref: str) -> np.ndarray:
+        """Load a stored image artifact as an RGB NumPy array."""
         return rgb(self.artifact(ref).read_bytes())
 
     def read_mask(self, ref: str, frame: str) -> np.ndarray:
+        """Load a binary mask artifact after verifying it belongs to the specified frame."""
         self.artifact(ref)
         if self.jobs[ref.split("/")[0]].masks.get(ref) != frame:
             raise ValueError("Mask belongs to a different frame")
         return self.image(ref)[:, :, 0] > 0
 
     def camera_bytes(self, ref: str, frame: str) -> bytes:
+        """Read a camera XYZ artifact after verifying it belongs to the specified frame."""
         path = self.artifact(ref)
         if self.jobs[ref.split("/")[0]].camera_frames.get(ref) != frame:
             raise ValueError("Camera point map does not belong to this frame")
         return path.read_bytes()
 
     def prepare(self, j: Job, files, video, full: bool):
+        """Decode inputs, reconstruct camera geometry, and optionally generate object candidates."""
         images = list(video_frames(video, self.max_frames)) if video else [rgb(d) for d in files]
         j.frames = [j.save(f"frame{i}.png", im) for i, im in enumerate(images)]
         j.info["stage"] = "geometry"
@@ -169,6 +184,7 @@ class Pipeline:
         j.info.update(candidates=candidates, result={"frames": j.frames}, status="awaiting_selection")
 
     def finish(self, j: Job, selection):
+        """Reconstruct selected objects, assemble the scene with physics, and store the audit report."""
         j.info["stage"] = "objects"
         views = [(np.load(self.artifact(v["world"])), np.load(self.artifact(v["camera"])), np.asarray(v["pose"])) for v in j.views]
         raw_items, by_frame = [], {}
@@ -214,6 +230,7 @@ class Pipeline:
         j.ready({"manifest": f"/scenes/{j.id}/manifest", "audit": audit_ref})
 
     def segment(self, j: Job, frame: str, points, box, prior: str, text: str | None = None):
+        """Validate prompts, run segmentation on a stored frame, and save resulting mask candidates."""
         image = self.image(frame)
         h, w = image.shape[:2]
         if not isinstance(points, list) or any(
@@ -236,6 +253,7 @@ class Pipeline:
         j.ready({"frame": frame})
 
     def object(self, j: Job, frame: str, mask, points):
+        """Reconstruct a single object mesh from a frame, optional mask, and optional camera XYZ map."""
         image = self.image(frame)
         cap = self.models.stages["objects"]
         if mask is None and cap.accepts("mask"):
