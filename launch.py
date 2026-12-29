@@ -26,12 +26,14 @@ PYTORCH3D_WHEEL_URL = (
 
 
 def install_requirements(python: str, requirements: Path) -> None:
+    """Install Python packages listed in ``requirements`` into ``python``."""
     if not requirements.is_file():
         raise FileNotFoundError(f"Requirements file not found: {requirements}")
     subprocess.run([python, "-m", "pip", "install", "-q", "-r", str(requirements)], cwd=SERVER_DIR, check=True)
 
 
 def ensure_geometry_and_segmentation(python: str) -> None:
+    """Install the pinned VGGT package and its runtime dependencies if missing."""
     if importlib.util.find_spec("vggt") is not None:
         return
     subprocess.run([python, "-m", "pip", "install", "-q", "--no-deps", VGGT_SPEC], check=True)
@@ -42,7 +44,11 @@ def ensure_geometry_and_segmentation(python: str) -> None:
 
 
 def ensure_sam3d_worker(python: str, env: dict[str, str]) -> None:
-    """Ensure the isolated Python 3.11 SAM 3D worker venv and checkpoint exist on Linux CUDA hosts."""
+    """Ensure the isolated Python 3.11 SAM 3D worker venv and checkpoint exist on Linux CUDA hosts.
+
+    Downloads the pinned Hugging Face model snapshot in parallel (``max_workers=8``)
+    when ``OBJECT_MODEL_CONFIG`` is not yet present on disk.
+    """
     if sys.platform != "linux" or not shutil.which("nvidia-smi"):
         return
     config_raw = env.get("OBJECT_MODEL_CONFIG", "").strip()
@@ -115,12 +121,13 @@ def ensure_sam3d_worker(python: str, env: dict[str, str]) -> None:
         from huggingface_hub import snapshot_download
 
         model_dir.mkdir(parents=True, exist_ok=True)
-        snapshot_download(repo_id=model_id, local_dir=str(model_dir), token=token, max_workers=1)
+        snapshot_download(repo_id=model_id, local_dir=str(model_dir), token=token, max_workers=8)
         if not config_path.is_file():
             raise RuntimeError(f"Downloaded {model_id} lacks {config_path}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI flags for skipping dependency installation or specifying a custom ``.env`` file."""
     parser = argparse.ArgumentParser(description="Install server dependencies, set up models, and start the server.")
     parser.add_argument("--skip-install", action="store_true", help="Skip pip/model setup before starting main.py.")
     parser.add_argument("--env-file", type=Path, default=None, help="Optional .env file to load before starting.")
@@ -128,6 +135,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Load environment configuration, optionally install dependencies/models, and run ``main.py``."""
     args = parse_args(argv)
     python = sys.executable
 
