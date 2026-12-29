@@ -99,7 +99,7 @@ def _make_client(base: str, key: str, timeout: float) -> OpenAI:
     """
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("LLM timeout must be finite and positive")
-    return OpenAI(base_url=base.rstrip("/"), api_key=key, timeout=timeout)
+    return OpenAI(base_url=base.rstrip("/"), api_key=key, timeout=timeout, max_retries=5)
 
 
 def _chat_json(client: OpenAI, model: str, system: str, user_content):

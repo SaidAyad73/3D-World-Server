@@ -155,6 +155,13 @@ def _load(config_path: Path, torch, budget_mib=None):
     """
     os.environ.setdefault("SPCONV_ALGO", "native")
     os.environ.setdefault("LIDRA_SKIP_INIT", "true")
+    # Structured latent sampling runs in FP32 (keep_sparse_fp32), which FlashAttention rejects.
+    # Pre-initialize tdfy_dit attention modules with SDPA before inference_pipeline forces
+    # ATTN_BACKEND/SPARSE_ATTN_BACKEND="flash_attn" on A100/H100/H200 GPUs.
+    os.environ.setdefault("ATTN_BACKEND", "sdpa")
+    os.environ.setdefault("SPARSE_ATTN_BACKEND", "sdpa")
+    import sam3d_objects.model.backbone.tdfy_dit.modules.attention  # noqa: F401
+    import sam3d_objects.model.backbone.tdfy_dit.modules.sparse  # noqa: F401
     from hydra.utils import instantiate
     from omegaconf import DictConfig, ListConfig, OmegaConf
     from safetensors.torch import load_file
