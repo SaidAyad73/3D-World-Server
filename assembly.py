@@ -13,6 +13,19 @@ _LOG = logging.getLogger(__name__)
 
 
 def _points(view, mask=None) -> np.ndarray:
+    """Extract finite, positive-depth world XYZ points from a view, optionally filtered by a mask.
+
+    Args:
+        view: Sequence whose first three entries are ``(world, camera, pose)`` arrays.
+        mask: Optional boolean array matching the ``H x W`` grid of the point maps.
+
+    Returns:
+        Array of shape ``(N, 3)`` containing valid world-space points.
+
+    Raises:
+        ValueError: If world and camera maps are not aligned ``H x W x 3`` grids or
+            ``mask`` does not match their spatial shape.
+    """
     world, camera, _ = view[:3]
     if world.ndim != 3 or world.shape[-1] != 3 or camera.shape != world.shape:
         raise ValueError("World and camera maps must share an H x W x 3 grid")
@@ -25,15 +38,42 @@ def _points(view, mask=None) -> np.ndarray:
 
 
 def _sample(points: np.ndarray, count: int) -> np.ndarray:
+    """Uniformly stride-sample at most ``count`` rows from ``points``.
+
+    Args:
+        points: Input array of points or normals along axis 0.
+        count: Target maximum number of rows to retain.
+
+    Returns:
+        Subsampled slice of ``points``.
+    """
     return points[:: max(1, (len(points) + count - 1) // count)]
 
 
 def _span(points: np.ndarray) -> float:
+    """Compute the Euclidean diagonal between the 2nd and 98th percentile corners.
+
+    Args:
+        points: Array of shape ``(N, 3)``.
+
+    Returns:
+        Robust spatial span as a float.
+    """
     lo, hi = np.percentile(points, [2, 98], axis=0)
     return float(np.linalg.norm(hi - lo))
 
 
 def _overlap(first, second) -> float:
+    """Compute symmetric nearest-neighbor overlap ratio between two sampled point clouds.
+
+    Args:
+        first: Tuple of ``(points, cKDTree, span)`` for the first instance.
+        second: Tuple of ``(points, cKDTree, span)`` for the second instance.
+
+    Returns:
+        Minimum directional fraction of points within 7% of the smaller span, or
+        ``0.0`` when scale ratios exceed 2x or bounding boxes do not intersect.
+    """
     a, ta, sa = first
     b, tb, sb = second
     radius = min(sa, sb) * 0.07
@@ -45,7 +85,15 @@ def _overlap(first, second) -> float:
 
 
 def associate(views, masks) -> list[list[tuple[int, int]]]:
-    """Greedily pair instances across views, at most once per frame per track."""
+    """Greedily pair instances across views, at most once per frame per track.
+
+    Args:
+        views: Per-frame view tuples containing world, camera, and pose arrays.
+        masks: Per-frame sequences of boolean instance masks aligned with ``views``.
+
+    Returns:
+        List of tracks, each a list of ``(frame_index, mask_index)`` pairs.
+    """
     tracks, last = [], []
     for frame, (view, frame_masks) in enumerate(zip(views, masks, strict=True)):
         samples, pairs = [], []
@@ -72,7 +120,17 @@ def associate(views, masks) -> list[list[tuple[int, int]]]:
 
 
 def clean_nested_masks(view, masks):
-    """Subtract closer foreground masks from background support masks using VGGT depth."""
+    """Subtract closer foreground masks from background support masks using VGGT depth.
+
+    Args:
+        view: View tuple whose camera XYZ map provides pixel depths.
+        masks: Sequence of boolean instance masks for a single frame.
+
+    Returns:
+        Tuple of ``(cleaned_masks, changes)``, where ``cleaned_masks`` contains
+        the updated boolean masks and ``changes`` lists dicts describing each
+        foreground subtraction applied.
+    """
     _, camera, _ = view[:3]
     valid = np.isfinite(camera).all(-1) & (camera[..., 2] > 0)
     depth = camera[..., 2]
@@ -116,7 +174,18 @@ def clean_nested_masks(view, masks):
 
 
 def _basis(views) -> np.ndarray:
-    """Compute an orthonormal (right, up, forward) basis aligned with camera poses and horizontal surfaces."""
+    """Compute an orthonormal (right, up, forward) basis aligned with camera poses and horizontal surfaces.
+
+    Args:
+        views: Non-empty sequence of view tuples with ``(world, camera, pose)``.
+
+    Returns:
+        Array of shape ``(3, 3)`` whose rows are right, up, and forward unit vectors.
+
+    Raises:
+        ValueError: If camera poses do not define a finite up vector or the first
+            view looks straight up or down.
+    """
     up = -np.mean([pose[:3, 1] for _, _, pose in (v[:3] for v in views)], axis=0)
     if not np.isfinite(up).all() or np.linalg.norm(up) < 1e-6:
         raise ValueError("Camera poses do not define a consistent up direction")
@@ -144,10 +213,27 @@ def _basis(views) -> np.ndarray:
 
 
 def _to_trimesh(scene_or_mesh) -> trimesh.Trimesh:
+    """Convert a trimesh ``Scene`` to a single ``Trimesh`` or return it unchanged.
+
+    Args:
+        scene_or_mesh: ``trimesh.Trimesh`` or ``trimesh.Scene`` instance.
+
+    Returns:
+        Single ``trimesh.Trimesh`` geometry.
+    """
     return scene_or_mesh if isinstance(scene_or_mesh, trimesh.Trimesh) else scene_or_mesh.to_geometry()
 
 
 def _obb_extents(mesh_or_scene, fallback_size) -> np.ndarray:
+    """Compute sorted oriented bounding-box extents, falling back to axis-aligned size.
+
+    Args:
+        mesh_or_scene: ``trimesh.Trimesh`` or ``trimesh.Scene`` geometry.
+        fallback_size: Axis-aligned extents used when OBB computation fails or is degenerate.
+
+    Returns:
+        Three positive extents sorted in descending order.
+    """
     try:
         geom = _to_trimesh(mesh_or_scene)
         if len(geom.vertices) >= 4:
@@ -160,7 +246,22 @@ def _obb_extents(mesh_or_scene, fallback_size) -> np.ndarray:
 
 
 def _place(view, mask, glb, basis, key):
-    """Load an object GLB, transform it into the scene basis, and return its centered mesh, center, and extents."""
+    """Load an object GLB, transform it into the scene basis, and return its centered mesh, center, and extents.
+
+    Args:
+        view: Source camera view tuple.
+        mask: Optional boolean mask used to check coverage against predicted depth points.
+        glb: Raw GLB bytes exported by the object reconstructor.
+        basis: Orthonormal scene basis matrix of shape ``(3, 3)``.
+        key: Object identifier used in error and warning messages.
+
+    Returns:
+        Tuple of ``(centered_scene, center, size)``.
+
+    Raises:
+        ValueError: If insufficient depth lies under the mask or the mesh bounds are
+            empty, non-finite, or degenerate.
+    """
     points = _sample(_points(view, mask), 4096) @ basis.T
     if len(points) < 3 or _span(points) <= 0:
         raise ValueError(f"{key}: insufficient depth under the selected mask")
@@ -178,7 +279,18 @@ def _place(view, mask, glb, basis, key):
 
 
 def _ray_mesh_hits(geom: trimesh.Trimesh, origins: np.ndarray, dirs: np.ndarray, multiple_hits: bool = False):
-    """Intersect rays with a triangle mesh using slab culling and Moller-Trumbore intersection."""
+    """Intersect rays with a triangle mesh using slab culling and Moller-Trumbore intersection.
+
+    Args:
+        geom: Triangle mesh to intersect.
+        origins: Ray origin coordinates of shape ``(R, 3)``.
+        dirs: Ray direction vectors of shape ``(R, 3)``.
+        multiple_hits: When ``True``, return all unique positive-distance intersections
+            per ray instead of only the closest hit.
+
+    Returns:
+        Tuple of ``(locations, ray_indices)`` with shapes ``(H, 3)`` and ``(H,)``.
+    """
     if not len(origins) or not len(geom.faces):
         return np.zeros((0, 3), dtype=float), np.zeros(0, dtype=int)
     tris = np.asarray(geom.triangles, dtype=np.float64)
@@ -230,7 +342,17 @@ def _ray_mesh_hits(geom: trimesh.Trimesh, origins: np.ndarray, dirs: np.ndarray,
 
 
 def _masked_ray_depth_metrics(item, world_to_cam, geom):
-    """Compare observed masked camera depths against predicted mesh ray-hit depths."""
+    """Compare observed masked camera depths against predicted mesh ray-hit depths.
+
+    Args:
+        item: Assembled object record containing ``view`` and optional ``mask``.
+        world_to_cam: 4x4 transform mapping scene world coordinates into camera space.
+        geom: Object ``trimesh.Trimesh`` placed in scene world coordinates.
+
+    Returns:
+        Dictionary of ray recall, median depths, median error, MAD, and radial scale
+        ratio ``radial_alpha``, or ``None`` when no mask or insufficient valid points exist.
+    """
     if (mask := item["mask"]) is None:
         return None
     cam_xyz = item["view"][1]
@@ -265,7 +387,16 @@ def _masked_ray_depth_metrics(item, world_to_cam, geom):
 
 
 def _mesh_contains_points(geom: trimesh.Trimesh, pts: np.ndarray) -> np.ndarray:
-    """Test point containment using odd-even ray parity voting along all three axes."""
+    """Test point containment using odd-even ray parity voting along all three axes.
+
+    Args:
+        geom: Closed or near-closed triangle mesh.
+        pts: Query coordinates of shape ``(N, 3)``.
+
+    Returns:
+        Boolean array of shape ``(N,)`` where ``True`` means at least 2 of 3 axes
+        report an odd intersection count.
+    """
     if not len(pts):
         return np.zeros(0, dtype=bool)
     votes = np.zeros(len(pts), dtype=int)
@@ -276,7 +407,16 @@ def _mesh_contains_points(geom: trimesh.Trimesh, pts: np.ndarray) -> np.ndarray:
 
 
 def _pair_penetration(geom_a: trimesh.Trimesh, geom_b: trimesh.Trimesh) -> dict | None:
-    """Estimate mutual vertex containment and vertical AABB overlap between two meshes."""
+    """Estimate mutual vertex containment and vertical AABB overlap between two meshes.
+
+    Args:
+        geom_a: First world-space triangle mesh.
+        geom_b: Second world-space triangle mesh.
+
+    Returns:
+        Dictionary with ``a_in_b_fraction``, ``b_in_a_fraction``, and ``aabb_overlap_y``,
+        or ``None`` if bounding boxes are disjoint or no sampled vertices penetrate.
+    """
     lo, hi = np.maximum(geom_a.bounds[0], geom_b.bounds[0]), np.minimum(geom_a.bounds[1], geom_b.bounds[1])
     if np.any(lo >= hi):
         return None
@@ -293,13 +433,30 @@ def _pair_penetration(geom_a: trimesh.Trimesh, geom_b: trimesh.Trimesh) -> dict 
 
 
 def _world_geom(item) -> trimesh.Trimesh:
+    """Return a copy of an item's mesh translated to its current world-space center.
+
+    Args:
+        item: Assembled object record with ``mesh`` and ``center``.
+
+    Returns:
+        World-space ``trimesh.Trimesh`` copy.
+    """
     g = _to_trimesh(item["mesh"]).copy()
     g.apply_translation(item["center"])
     return g
 
 
 def _audit_items(items, basis, floor_shift: float = 0.0) -> dict:
-    """Record per-object depth alignment, occlusion links, and pairwise mesh penetrations."""
+    """Record per-object depth alignment, occlusion links, and pairwise mesh penetrations.
+
+    Args:
+        items: List of placed object records.
+        basis: Orthonormal scene basis matrix of shape ``(3, 3)``.
+        floor_shift: Vertical offset already subtracted from object centers.
+
+    Returns:
+        Dictionary with ``objects`` audit records and ``overlaps`` pair reports.
+    """
     geoms = [_world_geom(it) for it in items]
     overlaps = [
         {"a": items[i]["id"], "b": items[j]["id"], **pen}
@@ -344,7 +501,15 @@ def _audit_items(items, basis, floor_shift: float = 0.0) -> dict:
 
 
 def _apply_radial_depth_alignment(items, basis) -> list:
-    """Rescale objects radially from their camera origin when doing so improves masked depth error."""
+    """Rescale objects radially from their camera origin when doing so improves masked depth error.
+
+    Args:
+        items: Placed object records updated in place when an adjustment is accepted.
+        basis: Orthonormal scene basis matrix of shape ``(3, 3)``.
+
+    Returns:
+        List of dictionaries summarizing each accepted radial scale adjustment.
+    """
     applied, pose_basis = [], np.eye(4)
     pose_basis[:3, :3] = basis
     for item in items:
@@ -373,7 +538,17 @@ def _apply_radial_depth_alignment(items, basis) -> list:
 
 
 def _support_surface_y(support_geom: trimesh.Trimesh, t_lo: np.ndarray, t_hi: np.ndarray):
-    """Estimate a supporting surface height below an object's XZ footprint via downward ray casting."""
+    """Estimate a supporting surface height below an object's XZ footprint via downward ray casting.
+
+    Args:
+        support_geom: Candidate supporting mesh in world space.
+        t_lo: Minimum world-space corner of the supported object's AABB.
+        t_hi: Maximum world-space corner of the supported object's AABB.
+
+    Returns:
+        Tuple of ``(support_y, hit_fraction)`` where ``support_y`` is the 80th-percentile
+        hit height or ``None`` if fewer than 35% of rays hit below ``t_hi[1]``.
+    """
     w, h, d = np.maximum(1e-5, t_hi - t_lo)
     gx, gz = np.meshgrid(np.linspace(t_lo[0] + 0.15 * w, t_hi[0] - 0.15 * w, 7), np.linspace(t_lo[2] + 0.15 * d, t_hi[2] - 0.15 * d, 7))
     start_y = max(float(t_hi[1]), float(support_geom.bounds[1][1])) + 0.1 * h + 1e-3
@@ -386,7 +561,16 @@ def _support_surface_y(support_geom: trimesh.Trimesh, t_lo: np.ndarray, t_hi: np
 
 
 def _resolve_contacts(items, scene_scale: float) -> list:
-    """Settle objects onto supports or the floor and push apart laterally interpenetrating pairs."""
+    """Settle objects onto supports or the floor and push apart laterally interpenetrating pairs.
+
+    Args:
+        items: Placed object records adjusted in place.
+        scene_scale: Positive reference vertical scale used for clearance epsilons.
+
+    Returns:
+        List of dictionaries describing each applied support settle, floor settle,
+        or lateral separation adjustment.
+    """
     eps, adjustments = max(1e-4, 1e-3 * scene_scale), []
     bounds_of = lambda it: (it["center"] - it["size"] / 2, it["center"] + it["size"] / 2)
     xz_area = lambda it: float(it["size"][0] * it["size"][2])
@@ -467,16 +651,35 @@ def _resolve_contacts(items, scene_scale: float) -> list:
 
 
 def _body(key: str, label: str, center: np.ndarray, size: np.ndarray, color: str, physics: dict) -> dict:
+    """Build a serialized scene manifest body dictionary with identity rotation."""
     return {"id": key, "label": label, "position": center.tolist(), "size": size.tolist(), "rotation": [0, 0, 0, 1], "color": color, "physics": physics}
 
 
 def _ground(low: np.ndarray, high: np.ndarray, height: float) -> dict:
+    """Create the fixed ground slab body spanning the scene XZ bounds."""
     t, mid, sz = height * 0.025, (low + high) / 2, high - low
     return _body("shell-floor", "Ground", np.array([mid[0], -t / 2, mid[1]]), np.array([sz[0], t, sz[1]]), "#b89979", {"rigid_body": {"body_type": "fixed"}})
 
 
 def assemble(views, instances, write, physics, units: str = "relative", audit_out: dict | None = None) -> dict:
-    """Write local meshes and return an open scene with a clear spawn near camera one."""
+    """Write local meshes and return an open scene with a clear spawn near camera one.
+
+    Args:
+        views: Non-empty sequence of view tuples with ``(world, camera, pose)``.
+        instances: Sequence of ``(id, label, view_index, mask, glb_bytes)`` tuples.
+        write: Callable ``(filename, bytes)`` used to persist each exported object GLB.
+        physics: Callable ``(label, size, units=...) -> dict`` returning component physics.
+        units: Length unit label stored in the manifest (``"relative"`` or ``"m"``).
+        audit_out: Optional dictionary populated in place with pre/post placement audits
+            and applied radial/contact adjustments.
+
+    Returns:
+        Version-2 scene manifest dictionary containing ``units``, ``spawn``, and ``objects``.
+
+    Raises:
+        ValueError: If no views are supplied, depth/camera positions are invalid, an
+            object ID is duplicated or invalid, or no unobstructed spawn point exists.
+    """
     if not views:
         raise ValueError("At least one view is required")
     samples = [_sample(_points(v), 16384) for v in views]

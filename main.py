@@ -13,7 +13,15 @@ from pipeline import Pipeline
 
 
 def default_models():
-    """Construct the model adapter bundle from required environment configuration."""
+    """Construct the model adapter bundle from required environment configuration.
+
+    Returns:
+        Configured ``Models`` manager holding lazy loaders for VGGT, SAM 3, and SAM 3D.
+
+    Raises:
+        RuntimeError: If any required environment variable is missing or empty.
+        ValueError: If grid side, confidence threshold, or duplicate IoU values are out of range.
+    """
     side, conf, iou = int(required("MASK_GRID_SIDE")), float(required("MASK_MIN_SCORE")), float(required("MASK_DUPLICATE_IOU"))
     if side < 1 or not 0 <= conf <= 1 or not 0 < iou <= 1:
         raise ValueError("Set a positive grid size, score in [0,1] and IoU in (0,1]")
@@ -33,7 +41,15 @@ def default_models():
 
 
 def default_physics():
-    """Construct either the schema-default or OpenAI-compatible physics estimator from environment config."""
+    """Construct either the schema-default or OpenAI-compatible physics estimator from environment config.
+
+    Returns:
+        ``DefaultPhysics`` when ``PHYSICS_PROVIDER`` is ``"default"`` or no provider/base URL
+        is configured, otherwise a ``Physics`` LLM-backed estimator.
+
+    Raises:
+        RuntimeError: If required environment variables for the selected provider are missing.
+    """
     schema = component_schema(required("CLIENT_CONTRACT"))
     provider = os.environ.get("PHYSICS_PROVIDER", "").strip().lower()
     base = os.environ.get("OPENAI_BASE_URL", "").strip()
@@ -43,14 +59,34 @@ def default_physics():
 
 
 def default_analyzer():
-    """Construct the VLM scene analyzer when guided segmentation mode is enabled."""
+    """Construct the VLM scene analyzer when guided segmentation mode is enabled.
+
+    Returns:
+        ``VisionSceneAnalyzer`` if ``SEGMENTATION_MODE`` is ``"guided"``, otherwise ``None``.
+
+    Raises:
+        RuntimeError: If guided mode is enabled and required OpenAI-compatible settings are missing.
+    """
     if os.environ.get("SEGMENTATION_MODE", "auto").strip().lower() != "guided":
         return None
     return VisionSceneAnalyzer(required("OPENAI_BASE_URL"), required("OPENAI_API_KEY"), required("OPENAI_MODEL"), float(required("LLM_TIMEOUT_SECONDS")))
 
 
 def build(models_factory=default_models, physics_factory=default_physics, analyzer_factory=default_analyzer):
-    """Load environment configuration, assemble the pipeline, and return the FastAPI app."""
+    """Load environment configuration, assemble the pipeline, and return the FastAPI app.
+
+    Args:
+        models_factory: Zero-argument callable returning a ``Models`` instance.
+        physics_factory: Zero-argument callable returning a ``PhysicsEstimator``.
+        analyzer_factory: Zero-argument callable returning a ``SceneAnalyzer`` or ``None``.
+
+    Returns:
+        Configured ``FastAPI`` application ready to serve via Uvicorn.
+
+    Raises:
+        RuntimeError: If any required environment variable is missing or empty.
+        ValueError: If ``MAX_FRAMES`` is not positive or ``SEGMENTATION_MODE`` is invalid.
+    """
     load_dotenv()
     max_frames = int(required("MAX_FRAMES"))
     if max_frames < 1:

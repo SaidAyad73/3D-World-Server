@@ -14,6 +14,17 @@ class CrossViewAdapter(nn.Module):
     """Low-rank cross-view residual attention module with optional confidence gating."""
 
     def __init__(self, dim: int, gated: bool = False, rank: int = 64, heads: int = 4):
+        """Initialize projection layers, output zero-initialization, and optional gate.
+
+        Args:
+            dim: Transformer token embedding dimension.
+            gated: If ``True``, enable confidence-weighted source bias and residual gating.
+            rank: Bottleneck attention dimension; must be divisible by ``heads``.
+            heads: Number of attention heads.
+
+        Raises:
+            ValueError: If ``rank`` is not divisible by ``heads``.
+        """
         super().__init__()
         if rank % heads != 0:
             raise ValueError(f"rank ({rank}) must be divisible by heads ({heads})")
@@ -37,7 +48,22 @@ class CrossViewAdapter(nn.Module):
         self.cover = nn.Parameter(torch.tensor(0.0))
 
     def forward(self, tokens: torch.Tensor, ctx: dict) -> torch.Tensor:
-        """Apply pooled cross-view residual attention across views with optional confidence gating."""
+        """Apply pooled cross-view residual attention across views with optional confidence gating.
+
+        Args:
+            tokens: Flattened multi-view token tensor of shape
+                ``(1, views * (special + gh * gw), dim)``.
+            ctx: Context dict containing ``shape`` as ``(views, gh, gw, special)``,
+                optional ``pool_size`` (default ``4``), optional ``strength`` (default
+                ``1.0``), and required ``quality`` when ``self.gated`` is ``True``.
+
+        Returns:
+            Tensor with the same shape and dtype as ``tokens`` containing the residual update.
+
+        Raises:
+            ValueError: If token shape does not match ``ctx["shape"]`` or confidence
+                ``quality`` is missing for a gated adapter.
+        """
         pool_size = int(ctx.get("pool_size", 4))
         views, gh, gw, special = ctx["shape"]
         batch_size, total_tokens, dim = tokens.shape
@@ -116,7 +142,21 @@ class CrossViewAdapter(nn.Module):
 def confidence_quality_map(
     prediction: dict, height: int, width: int, patch_size: int = 14
 ) -> torch.Tensor:
-    """Compute per-patch normalized confidence map from a base VGGT forward pass."""
+    """Compute per-patch normalized confidence map from a base VGGT forward pass.
+
+    Args:
+        prediction: VGGT output dictionary containing ``world_points_conf`` and ``depth_conf``.
+        height: Input image height in pixels.
+        width: Input image width in pixels.
+        patch_size: Square patch stride for average pooling.
+
+    Returns:
+        Per-patch normalized quality tensor formed by the geometric mean of pooled
+        world-point and depth confidence maps.
+
+    Raises:
+        KeyError: If ``world_points_conf`` or ``depth_conf`` is missing from ``prediction``.
+    """
     maps = []
     for key in ("world_points_conf", "depth_conf"):
         if key not in prediction:
@@ -137,7 +177,17 @@ _GDRIVE_FILE_RE = re.compile(r"/file/d/([A-Za-z0-9_-]+)|[?&]id=([A-Za-z0-9_-]+)"
 
 
 def _normalize_download_url(url: str) -> str:
-    """Convert Google Drive share links into direct download URLs."""
+    """Convert Google Drive share links into direct download URLs.
+
+    Args:
+        url: Original HTTP(S) URL.
+
+    Returns:
+        Direct download URL for Google Drive links, or ``url`` unchanged otherwise.
+
+    Raises:
+        ValueError: If a Google Drive URL does not contain a recognizable file ID.
+    """
     parsed = urlparse(url)
     host = parsed.netloc.lower()
     if host in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
@@ -153,7 +203,20 @@ def _normalize_download_url(url: str) -> str:
 
 
 def resolve_adapter_path(source: str | Path, cache_dir: str | Path | None = None) -> Path:
-    """Return a local checkpoint path, downloading and caching if source is an HTTP(S) URL."""
+    """Return a local checkpoint path, downloading and caching if source is an HTTP(S) URL.
+
+    Args:
+        source: Local filesystem path or HTTP(S) URL pointing to an adapter checkpoint.
+        cache_dir: Optional directory for caching downloaded checkpoints; defaults to
+            ``~/.cache/3d_world``.
+
+    Returns:
+        Resolved local ``Path`` to the checkpoint file.
+
+    Raises:
+        RuntimeError: If a download returns HTML or empty content instead of a binary checkpoint.
+        FileNotFoundError: If a local checkpoint path does not exist.
+    """
     text = str(source).strip()
     if text.startswith(("http://", "https://")):
         import httpx
@@ -190,7 +253,20 @@ def load_crossview_adapter(
     device: str | torch.device,
     cache_dir: str | Path | None = None,
 ) -> nn.ModuleList:
-    """Load a CrossViewAdapter checkpoint (local path or URL) with strict validation."""
+    """Load a CrossViewAdapter checkpoint (local path or URL) with strict validation.
+
+    Args:
+        source: Local path or HTTP(S) URL of the adapter checkpoint.
+        dim: Transformer token embedding dimension expected by the adapter layers.
+        device: Target PyTorch device.
+        cache_dir: Optional cache directory used when downloading from a URL.
+
+    Returns:
+        Frozen ``nn.ModuleList`` of ``CrossViewAdapter`` modules placed on ``device`` in eval mode.
+
+    Raises:
+        ValueError: If the checkpoint state dict is empty, invalid, or contains non-numeric block keys.
+    """
     checkpoint_path = resolve_adapter_path(source, cache_dir=cache_dir)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     state = checkpoint["state"] if isinstance(checkpoint, dict) and "state" in checkpoint else checkpoint

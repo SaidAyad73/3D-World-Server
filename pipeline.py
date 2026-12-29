@@ -16,13 +16,31 @@ from physics import validate_components
 
 
 def rgb(data: bytes) -> np.ndarray:
-    """Decode raw image bytes into an EXIF-oriented RGB NumPy array."""
+    """Decode raw image bytes into an EXIF-oriented RGB NumPy array.
+
+    Args:
+        data: Raw encoded image file bytes.
+
+    Returns:
+        ``H x W x 3`` ``uint8`` RGB array with EXIF orientation applied.
+    """
     with Image.open(BytesIO(data)) as frame:
         return np.array(ImageOps.exif_transpose(frame).convert("RGB"))
 
 
 def video_frames(path, limit: int):
-    """Yield up to limit evenly spaced RGB frames decoded from a video file."""
+    """Yield up to ``limit`` evenly spaced RGB frames decoded from a video file.
+
+    Args:
+        path: Filesystem path to the video file.
+        limit: Maximum number of frames to sample and yield.
+
+    Yields:
+        RGB ``np.ndarray`` frames sampled across the video duration.
+
+    Raises:
+        ValueError: If the video contains no readable frames or a frame fails to decode.
+    """
     stream = cv2.VideoCapture(str(path))
     try:
         count = int(stream.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -39,9 +57,27 @@ def video_frames(path, limit: int):
 
 
 class Job:
-    """Tracks execution state, artifact paths, masks, and scene manifest for one pipeline job."""
+    """Tracks execution state, artifact paths, masks, and scene manifest for one pipeline job.
+
+    Attributes:
+        id: Unique 32-character hexadecimal job identifier.
+        dir: Filesystem directory holding persisted artifacts for this job.
+        info: Mutable status dictionary returned by API polling endpoints.
+        frames: Ordered list of saved source frame artifact references.
+        views: Serialized view metadata records produced during geometry preparation.
+        assets: Set of filenames saved under ``self.dir``.
+        masks: Mapping from saved mask artifact reference to its parent frame reference.
+        camera_frames: Mapping from saved camera XYZ artifact reference to its frame reference.
+        scene: Final assembled scene manifest dictionary when ready.
+    """
 
     def __init__(self, root: Path, revision: str):
+        """Create a new job directory under ``root`` and initialize queued status metadata.
+
+        Args:
+            root: Base data directory where per-job subdirectories are created.
+            revision: Model revision label recorded in ``self.info``.
+        """
         self.id = uuid4().hex
         self.dir = root / self.id
         self.dir.mkdir(parents=True)
@@ -53,7 +89,15 @@ class Job:
         self.scene = None
 
     def save(self, name: str, data) -> str:
-        """Persist bytes, PNG image, or NumPy array under the job directory and return its reference."""
+        """Persist bytes, PNG image, or NumPy array under the job directory and return its reference.
+
+        Args:
+            name: Filename relative to ``self.dir``.
+            data: Raw ``bytes``, image array (when ``name`` ends with ``.png``), or ``np.ndarray``.
+
+        Returns:
+            Artifact reference formatted as ``"<job_id>/<name>"``.
+        """
         path = self.dir / name
         if isinstance(data, bytes):
             path.write_bytes(data)
@@ -65,7 +109,19 @@ class Job:
         return f"{self.id}/{name}"
 
     def mask(self, frame: str, data: np.ndarray, label: str = "unknown") -> dict:
-        """Save a non-empty binary mask PNG tied to frame and return a candidate descriptor."""
+        """Save a non-empty binary mask PNG tied to ``frame`` and return a candidate descriptor.
+
+        Args:
+            frame: Source frame artifact reference.
+            data: Boolean mask array containing at least one ``True`` pixel.
+            label: Initial object label assigned to the candidate.
+
+        Returns:
+            Candidate dictionary containing ``id``, ``frame``, ``mask``, and ``label``.
+
+        Raises:
+            ValueError: If ``data`` is empty.
+        """
         if not data.any():
             raise ValueError("Mask is empty")
         ref = self.save(f"{uuid4().hex}.png", data.astype("uint8") * 255)
@@ -73,30 +129,70 @@ class Job:
         return {"id": uuid4().hex, "frame": frame, "mask": ref, "label": label}
 
     def ready(self, result: dict):
-        """Mark the job as ready with the supplied result payload."""
+        """Mark the job as ready with the supplied result payload.
+
+        Args:
+            result: Result dictionary stored in ``self.info["result"]``.
+        """
         self.info.update(result=result, status="ready")
 
 
 class Pipeline:
-    """Coordinates geometry, segmentation, object reconstruction, assembly, and physics jobs."""
+    """Coordinates geometry, segmentation, object reconstruction, assembly, and physics jobs.
+
+    Attributes:
+        root: Base directory for job artifacts.
+        models: ``Models`` manager coordinating lazy model stages.
+        physics: ``PhysicsEstimator`` adapter used for object physics properties.
+        revision: Model revision identifier attached to created jobs.
+        max_frames: Maximum number of images or sampled video frames per job.
+        scene_analyzer: Optional ``SceneAnalyzer`` used in ``"guided"`` segmentation mode.
+        segmentation_mode: Either ``"auto"`` or ``"guided"``.
+        jobs: Registry mapping job IDs to active ``Job`` instances.
+    """
 
     def __init__(
         self, root, models, physics: PhysicsEstimator, revision: str, max_frames: int,
         scene_analyzer: SceneAnalyzer | None = None, segmentation_mode: str = "auto",
     ):
+        """Initialize the pipeline orchestrator.
+
+        Args:
+            root: Root directory path for job storage.
+            models: ``Models`` manager instance.
+            physics: ``PhysicsEstimator`` adapter instance.
+            revision: Model revision string recorded on jobs.
+            max_frames: Maximum allowed input frames per prepare call.
+            scene_analyzer: Optional ``SceneAnalyzer`` for guided text-prompted segmentation.
+            segmentation_mode: Segmentation strategy (``"auto"`` or ``"guided"``).
+        """
         self.root = Path(root)
         self.models, self.physics, self.revision, self.max_frames = models, physics, revision, max_frames
         self.scene_analyzer, self.segmentation_mode = scene_analyzer, segmentation_mode
         self.jobs: dict[str, Job] = {}
 
     def new(self) -> Job:
-        """Create, register, and return a new job scoped to the pipeline data directory."""
+        """Create, register, and return a new job scoped to the pipeline data directory.
+
+        Returns:
+            Newly created :class:`Job` instance.
+        """
         j = Job(self.root, self.revision)
         self.jobs[j.id] = j
         return j
 
     def artifact(self, ref: str) -> Path:
-        """Validate a '<job_id>/<filename>' artifact reference and return its local path."""
+        """Validate a ``<job_id>/<filename>`` artifact reference and return its local path.
+
+        Args:
+            ref: Artifact reference string matching ``<32 hex>/<name>.(png|npy|glb|json)``.
+
+        Returns:
+            Filesystem ``Path`` to the existing job artifact.
+
+        Raises:
+            ValueError: If ``ref`` is malformed or references an unknown/expired job or asset.
+        """
         if not re.fullmatch(r"[a-f0-9]{32}/[a-zA-Z0-9_-]+[.](png|npy|glb|json)", ref):
             raise ValueError("Invalid artifact reference")
         key, name = ref.split("/")
@@ -105,25 +201,67 @@ class Pipeline:
         return self.jobs[key].dir / name
 
     def image(self, ref: str) -> np.ndarray:
-        """Load a stored image artifact as an RGB NumPy array."""
+        """Load a stored image artifact as an RGB NumPy array.
+
+        Args:
+            ref: Artifact reference pointing to a stored image.
+
+        Returns:
+            Decoded ``H x W x 3`` RGB ``np.ndarray``.
+        """
         return rgb(self.artifact(ref).read_bytes())
 
     def read_mask(self, ref: str, frame: str) -> np.ndarray:
-        """Load a binary mask artifact after verifying it belongs to the specified frame."""
+        """Load a binary mask artifact after verifying it belongs to the specified frame.
+
+        Args:
+            ref: Mask artifact reference.
+            frame: Expected parent frame artifact reference.
+
+        Returns:
+            Boolean 2D mask array.
+
+        Raises:
+            ValueError: If the mask belongs to a different frame.
+        """
         self.artifact(ref)
         if self.jobs[ref.split("/")[0]].masks.get(ref) != frame:
             raise ValueError("Mask belongs to a different frame")
         return self.image(ref)[:, :, 0] > 0
 
     def camera_bytes(self, ref: str, frame: str) -> bytes:
-        """Read a camera XYZ artifact after verifying it belongs to the specified frame."""
+        """Read a camera XYZ artifact after verifying it belongs to the specified frame.
+
+        Args:
+            ref: Camera XYZ ``.npy`` artifact reference.
+            frame: Expected parent frame artifact reference.
+
+        Returns:
+            Raw bytes of the stored ``.npy`` file.
+
+        Raises:
+            ValueError: If the camera point map does not belong to ``frame``.
+        """
         path = self.artifact(ref)
         if self.jobs[ref.split("/")[0]].camera_frames.get(ref) != frame:
             raise ValueError("Camera point map does not belong to this frame")
         return path.read_bytes()
 
     def prepare(self, j: Job, files, video, full: bool):
-        """Decode inputs, reconstruct camera geometry, and optionally generate object candidates."""
+        """Decode inputs, reconstruct camera geometry, and optionally generate object candidates.
+
+        Args:
+            j: Target job being populated.
+            files: Sequence of raw image byte payloads (used when ``video`` is falsy).
+            video: Optional path to an uploaded video file to sample frames from.
+            full: When ``False``, mark the job ready with geometry views only; when
+                ``True``, also segment/associate object candidates and transition to
+                ``"awaiting_selection"``.
+
+        Raises:
+            ValueError: If geometry returns mismatched counts/grids, invalid poses or
+                intrinsics, or inconsistent/unsupported units.
+        """
         images = list(video_frames(video, self.max_frames)) if video else [rgb(d) for d in files]
         j.frames = [j.save(f"frame{i}.png", im) for i, im in enumerate(images)]
         j.info["stage"] = "geometry"
@@ -184,7 +322,16 @@ class Pipeline:
         j.info.update(candidates=candidates, result={"frames": j.frames}, status="awaiting_selection")
 
     def finish(self, j: Job, selection):
-        """Reconstruct selected objects, assemble the scene with physics, and store the audit report."""
+        """Reconstruct selected objects, assemble the scene with physics, and store the audit report.
+
+        Args:
+            j: Job in ``"awaiting_selection"`` state containing prepared views.
+            selection: Validated ``Selection`` payload of chosen object candidates.
+
+        Raises:
+            ValueError: If caller-supplied physics overrides fail schema validation or
+                scene assembly encounters invalid inputs.
+        """
         j.info["stage"] = "objects"
         views = [(np.load(self.artifact(v["world"])), np.load(self.artifact(v["camera"])), np.asarray(v["pose"])) for v in j.views]
         raw_items, by_frame = [], {}
@@ -230,7 +377,19 @@ class Pipeline:
         j.ready({"manifest": f"/scenes/{j.id}/manifest", "audit": audit_ref})
 
     def segment(self, j: Job, frame: str, points, box, prior: str, text: str | None = None):
-        """Validate prompts, run segmentation on a stored frame, and save resulting mask candidates."""
+        """Validate prompts, run segmentation on a stored frame, and save resulting mask candidates.
+
+        Args:
+            j: Target job receiving candidate masks.
+            frame: Artifact reference of the frame to segment.
+            points: List of ``[x, y, label]`` point prompts within image bounds.
+            box: Optional ``[x1, y1, x2, y2]`` box prompt within image bounds.
+            prior: Optional artifact reference of a prior mask belonging to ``frame``.
+            text: Optional text prompt phrase.
+
+        Raises:
+            ValueError: If point/box coordinates are invalid or returned masks are misaligned.
+        """
         image = self.image(frame)
         h, w = image.shape[:2]
         if not isinstance(points, list) or any(
@@ -253,7 +412,20 @@ class Pipeline:
         j.ready({"frame": frame})
 
     def object(self, j: Job, frame: str, mask, points):
-        """Reconstruct a single object mesh from a frame, optional mask, and optional camera XYZ map."""
+        """Reconstruct a single object mesh from a frame, optional mask, and optional camera XYZ map.
+
+        Args:
+            j: Target job receiving the exported ``object.glb`` asset.
+            frame: Artifact reference of the source RGB frame.
+            mask: Optional boolean mask array; auto-segmented when omitted and unambiguous.
+            points: Optional raw ``.npy`` bytes of camera-space XYZ coordinates; inferred
+                via geometry stage when omitted and available.
+
+        Raises:
+            ValueError: If auto-segmentation is ambiguous, the mask is empty/misaligned,
+                or camera XYZ points are non-floating, misaligned, non-finite, or behind
+                the camera.
+        """
         image = self.image(frame)
         cap = self.models.stages["objects"]
         if mask is None and cap.accepts("mask"):

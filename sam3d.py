@@ -16,13 +16,34 @@ _OPENCV_TO_SAM3D = np.array([-1, -1, 1], dtype=np.float32)
 
 
 def _module_bytes(module) -> int:
-    """Return the combined byte size of a module's parameters and buffers."""
+    """Return the combined byte size of a module's parameters and buffers.
+
+    Args:
+        module: PyTorch ``nn.Module`` to measure.
+
+    Returns:
+        Total parameter and buffer storage size in bytes.
+    """
     return sum(t.numel() * t.element_size() for t in (*module.parameters(), *module.buffers()))
 
 
 @contextmanager
 def _budget(cuda, budget_mib: int, stage, on_error=None):
-    """Temporarily cap CUDA process memory fraction and map OOM errors to ModelResourceError."""
+    """Temporarily cap CUDA process memory fraction and map OOM errors to ``ModelResourceError``.
+
+    Args:
+        cuda: ``torch.cuda`` module interface.
+        budget_mib: Allowed VRAM budget in MiB (must be positive and <= total GPU memory).
+        stage: Zero-argument callable returning the active stage label for diagnostics.
+        on_error: Optional cleanup callback invoked on ``OutOfMemoryError``.
+
+    Yields:
+        Control inside the budgeted CUDA memory context.
+
+    Raises:
+        ValueError: If ``budget_mib`` is non-positive or exceeds total GPU memory.
+        ModelResourceError: If allocation exceeds the budget or CUDA raises OOM.
+    """
     _, total = cuda.mem_get_info()
     if not 0 < budget_mib <= total / _MIB:
         raise ValueError(f"OBJECT_VRAM_MIB must be positive and at most {total // _MIB}")
@@ -50,7 +71,14 @@ def _budget(cuda, budget_mib: int, stage, on_error=None):
 
 
 def _page_weights(pipeline, torch, budget_mib=None, headroom_mib=None):
-    """Attach forward hooks that page SAM 3D submodules between CPU and CUDA with LRU eviction."""
+    """Attach forward hooks that page SAM 3D submodules between CPU and CUDA with LRU eviction.
+
+    Args:
+        pipeline: Instantiated SAM 3D inference pipeline with ``models`` and ``condition_embedders``.
+        torch: Imported ``torch`` module.
+        budget_mib: Optional VRAM budget in MiB; when ``None``, modules offload immediately after forward.
+        headroom_mib: Optional extra safety headroom in MiB reserved during LRU eviction.
+    """
     resident, footprints = [], {}
     budget_bytes = budget_mib * _MIB if budget_mib is not None else None
     headroom_bytes = (headroom_mib if headroom_mib is not None else max(2048, int(budget_mib * 0.25))) * _MIB if budget_mib is not None else 0
@@ -112,7 +140,19 @@ def _page_weights(pipeline, torch, budget_mib=None, headroom_mib=None):
 
 
 def _load(config_path: Path, torch, budget_mib=None):
-    """Instantiate InferencePipelinePointMap on CPU with FP32 sparse layers, gsplat baking, and paging."""
+    """Instantiate ``InferencePipelinePointMap`` on CPU with FP32 sparse layers, gsplat baking, and paging.
+
+    Args:
+        config_path: Path to the SAM 3D Hydra YAML configuration file.
+        torch: Imported ``torch`` module.
+        budget_mib: Optional VRAM budget in MiB forwarded to :func:`_page_weights`.
+
+    Returns:
+        Configured ``PagedPipeline`` instance ready for inference.
+
+    Raises:
+        ValueError: If ``config_path`` does not target ``InferencePipelinePointMap``.
+    """
     os.environ.setdefault("SPCONV_ALGO", "native")
     from hydra.utils import instantiate
     from omegaconf import DictConfig, ListConfig, OmegaConf
@@ -172,7 +212,22 @@ def _load(config_path: Path, torch, budget_mib=None):
 
 
 def _object_pipeline(device, config, budget_mib, texture_mode="baked", layout_postprocess=False):
-    """Validate CUDA/BF16 support, load the paged SAM 3D pipeline, and return a reconstruction callable."""
+    """Validate CUDA/BF16 support, load the paged SAM 3D pipeline, and return a reconstruction callable.
+
+    Args:
+        device: Compute device string (must be ``"cuda"``).
+        config: Path to the SAM 3D configuration file.
+        budget_mib: CUDA VRAM budget in MiB.
+        texture_mode: Texture export mode (``"baked"`` or ``"vertex"``).
+        layout_postprocess: Whether to run SAM 3D layout postprocessing.
+
+    Returns:
+        Callable ``reconstruct(image, mask, camera_xyz) -> bytes`` returning GLB data.
+
+    Raises:
+        ValueError: If ``texture_mode`` is not ``"baked"`` or ``"vertex"``.
+        RuntimeError: If CUDA is unavailable or native BF16 is unsupported.
+    """
     import torch
 
     if texture_mode not in ("baked", "vertex"):
@@ -198,14 +253,41 @@ def _object_pipeline(device, config, budget_mib, texture_mode="baked", layout_po
 
 
 def _sam3d_pointmap(image, mask, camera_xyz) -> np.ndarray:
-    """Validate inputs and convert OpenCV camera XYZ coordinates into SAM 3D coordinates."""
+    """Validate inputs and convert OpenCV camera XYZ coordinates into SAM 3D coordinates.
+
+    Args:
+        image: RGB frame as an ``H x W x 3`` ``np.ndarray``.
+        mask: Non-empty boolean mask matching ``image.shape[:2]``.
+        camera_xyz: Floating-point camera XYZ array matching ``image.shape``.
+
+    Returns:
+        ``float32`` point map scaled by ``(-1, -1, 1)`` for SAM 3D.
+
+    Raises:
+        ValueError: If shapes or dtypes are misaligned or ``mask`` is empty.
+    """
     if camera_xyz.shape != image.shape or camera_xyz.dtype.kind != "f" or mask.shape != image.shape[:2] or not mask.any():
         raise ValueError("Object reconstruction needs aligned RGB, floating XYZ and a nonempty mask")
     return np.asarray(camera_xyz, dtype=np.float32) * _OPENCV_TO_SAM3D
 
 
 def _reconstruct(pipeline, image, mask, camera_xyz, texture_mode="baked", layout_postprocess=False) -> bytes:
-    """Run SAM 3D on a masked RGBA frame, transform vertices to camera space, and export GLB bytes."""
+    """Run SAM 3D on a masked RGBA frame, transform vertices to camera space, and export GLB bytes.
+
+    Args:
+        pipeline: Loaded ``PagedPipeline`` instance.
+        image: RGB frame as an ``H x W x 3`` ``np.ndarray``.
+        mask: Non-empty boolean mask matching ``image.shape[:2]``.
+        camera_xyz: Floating-point OpenCV camera-space XYZ map matching ``image.shape``.
+        texture_mode: Texture export mode (``"baked"`` or ``"vertex"``).
+        layout_postprocess: Whether to enable SAM 3D layout postprocessing.
+
+    Returns:
+        Exported binary GLB bytes positioned in OpenCV camera coordinates.
+
+    Raises:
+        RuntimeError: If the model produces no mesh or an empty mesh.
+    """
     import torch
     from sam3d_objects.utils.visualization import SceneVisualizer
 

@@ -20,7 +20,15 @@ _LOG = logging.getLogger(__name__)
 
 
 def _sanitized_env(executable: Path) -> dict[str, str]:
-    """Copy the current environment with parent Python paths and secrets removed."""
+    """Copy the current environment with parent Python paths and secrets removed.
+
+    Args:
+        executable: Path to the isolated worker Python interpreter whose parent
+            directory is prepended to ``PATH``.
+
+    Returns:
+        Sanitized environment dictionary with ``PYTHONNOUSERSITE=1``.
+    """
     env = os.environ.copy()
     for key in ("PYTHONHOME", "PYTHONPATH", "OPENAI_API_KEY", "SESSION_TOKEN", "HF_TOKEN"):
         env.pop(key, None)
@@ -30,7 +38,15 @@ def _sanitized_env(executable: Path) -> dict[str, str]:
 
 
 def _frame_digest(image: np.ndarray, camera_xyz: np.ndarray) -> str:
-    """Compute a SHA-256 digest of an image and its camera XYZ array for cache reuse."""
+    """Compute a SHA-256 digest of an image and its camera XYZ array for cache reuse.
+
+    Args:
+        image: RGB frame array.
+        camera_xyz: Camera-space XYZ point map array.
+
+    Returns:
+        Hexadecimal SHA-256 digest string covering shapes, dtypes, and raw bytes.
+    """
     h = hashlib.sha256(repr((image.shape, str(image.dtype), camera_xyz.shape, str(camera_xyz.dtype))).encode())
     h.update(np.ascontiguousarray(image).tobytes())
     h.update(np.ascontiguousarray(camera_xyz).tobytes())
@@ -38,9 +54,28 @@ def _frame_digest(image: np.ndarray, camera_xyz: np.ndarray) -> str:
 
 
 class PersistentObjectWorker:
-    """Warm isolated child process reusing loaded weights and per-frame XYZ maps."""
+    """Warm isolated child process reusing loaded weights and per-frame XYZ maps.
+
+    Attributes:
+        executable: Path to the isolated Python interpreter.
+        device: Compute device identifier passed to the worker.
+        checkpoint: Path to the SAM 3D Hydra config file.
+        budget_mib: CUDA VRAM budget in MiB.
+        texture_mode: Texture export mode (``"baked"`` or ``"vertex"``).
+        layout_postprocess: Whether layout postprocessing is enabled in the worker.
+    """
 
     def __init__(self, executable: Path, device: str, checkpoint: Path, budget_mib: int, texture_mode: str = "baked", layout_postprocess: bool = False):
+        """Configure the persistent worker and register an ``atexit`` shutdown hook.
+
+        Args:
+            executable: Path to the isolated Python interpreter.
+            device: Compute device string passed to ``--serve``.
+            checkpoint: Path to the SAM 3D configuration file.
+            budget_mib: CUDA VRAM budget in MiB.
+            texture_mode: Texture mode (``"baked"`` or ``"vertex"``).
+            layout_postprocess: Whether to enable SAM 3D layout postprocessing.
+        """
         self.executable, self.device, self.checkpoint = executable, device, checkpoint
         self.budget_mib, self.texture_mode, self.layout_postprocess = int(budget_mib), texture_mode, bool(layout_postprocess)
         self._lock = threading.Lock()
@@ -50,6 +85,11 @@ class PersistentObjectWorker:
         atexit.register(self.close)
 
     def _start(self):
+        """Spawn the isolated worker subprocess and wait for its JSON readiness banner.
+
+        Raises:
+            RuntimeError: If the worker exits before emitting a banner or reports ``ready=False``.
+        """
         cmd = [
             str(self.executable), str(Path(__file__).resolve()), "--serve",
             self.device, str(self.checkpoint), str(self.budget_mib),
@@ -69,6 +109,7 @@ class PersistentObjectWorker:
         _LOG.info("Persistent object worker ready (cold_load=%.2fs)", banner.get("cold_load_s", 0.0))
 
     def _terminate(self):
+        """Send shutdown over stdin, wait up to 10 seconds, force-kill if needed, and close pipes."""
         proc, self._process, self._cached_digest = self._process, None, None
         if proc is None:
             return
@@ -95,7 +136,21 @@ class PersistentObjectWorker:
             self._terminate()
 
     def __call__(self, image, mask, camera_xyz) -> bytes:
-        """Reconstruct a masked object into GLB bytes, reusing cached per-frame arrays when unchanged."""
+        """Reconstruct a masked object into GLB bytes, reusing cached per-frame arrays when unchanged.
+
+        Args:
+            image: RGB frame as an ``H x W x 3`` ``np.ndarray``.
+            mask: Boolean segmentation mask matching ``image.shape[:2]``.
+            camera_xyz: OpenCV camera-space XYZ point map matching ``image.shape``.
+
+        Returns:
+            Validated raw GLB binary bytes.
+
+        Raises:
+            ModelResourceError: If the worker reports a CUDA resource/OOM failure.
+            ValueError: If the worker reports invalid input or returns an invalid/incomplete GLB.
+            RuntimeError: If the worker exits unexpectedly or reports another execution error.
+        """
         with self._lock:
             self._closed = False
             if self._process is None or self._process.poll() is not None:
@@ -131,7 +186,22 @@ class PersistentObjectWorker:
 
 
 def external_objects(device, config, budget_mib, python, texture_mode="baked", layout_postprocess=False):
-    """Validate interpreter and config paths and return a persistent isolated object worker."""
+    """Validate interpreter and config paths and return a persistent isolated object worker.
+
+    Args:
+        device: Compute device string passed to the worker.
+        config: Path to the SAM 3D configuration file.
+        budget_mib: CUDA memory budget in MiB.
+        python: Path to the isolated Python interpreter executable.
+        texture_mode: Texture export mode (``"baked"`` or ``"vertex"``).
+        layout_postprocess: Whether to enable SAM 3D layout postprocessing.
+
+    Returns:
+        Configured :class:`PersistentObjectWorker` instance.
+
+    Raises:
+        FileNotFoundError: If ``python`` or ``config`` does not exist.
+    """
     executable = Path(python).expanduser().absolute()
     if not executable.is_file():
         raise FileNotFoundError(f"Missing object worker interpreter: {executable}")
@@ -139,7 +209,18 @@ def external_objects(device, config, budget_mib, python, texture_mode="baked", l
 
 
 def _serve(device, config, budget_mib, texture_mode, layout_postprocess):
-    """Run the JSON-lines stdin/stdout server loop inside the isolated SAM 3D worker process."""
+    """Run the JSON-lines stdin/stdout server loop inside the isolated SAM 3D worker process.
+
+    Redirects normal stdout to stderr so protocol messages written to the duplicated
+    stdout descriptor remain unambiguous.
+
+    Args:
+        device: Compute device identifier string.
+        config: Path to the SAM 3D configuration file.
+        budget_mib: CUDA VRAM budget in MiB (string or int).
+        texture_mode: Texture export mode (``"baked"`` or ``"vertex"``).
+        layout_postprocess: String flag (``"true"`` enables layout postprocessing).
+    """
     if cuda_home := os.environ.get("CUDA_HOME"):
         headers = Path(cuda_home) / "targets/x86_64-linux/include"
         if (headers / "cuda_runtime_api.h").is_file():

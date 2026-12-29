@@ -15,7 +15,15 @@ from dotenv import load_dotenv
 
 @contextmanager
 def running(args, **kwargs):
-    """Launch a subprocess and ensure it is terminated and reaped when exiting the context."""
+    """Launch a subprocess and ensure it is terminated and reaped when exiting the context.
+
+    Args:
+        args: Command sequence passed to ``subprocess.Popen``.
+        **kwargs: Additional keyword arguments forwarded to ``subprocess.Popen``.
+
+    Yields:
+        Active ``subprocess.Popen`` handle.
+    """
     process = subprocess.Popen(args, **kwargs)
     try:
         yield process
@@ -26,7 +34,17 @@ def running(args, **kwargs):
 
 
 def wait_ready(url, process, seconds):
-    """Poll the authenticated /health endpoint until it returns a version or the deadline expires."""
+    """Poll the authenticated ``/health`` endpoint until it returns a version or the deadline expires.
+
+    Args:
+        url: Base HTTP(S) URL of the server or tunnel.
+        process: Associated subprocess handle checked for early exit.
+        seconds: Timeout in seconds for both polling and individual requests.
+
+    Raises:
+        RuntimeError: If ``process`` exits before the health check succeeds.
+        TimeoutError: If the endpoint does not become ready within ``seconds``.
+    """
     deadline = time.monotonic() + seconds
     headers = {"Authorization": "Bearer " + os.environ["SESSION_TOKEN"]}
     while time.monotonic() < deadline:
@@ -44,7 +62,13 @@ def wait_ready(url, process, seconds):
 
 
 def launch():
-    """Start the loopback server and a Cloudflare Quick Tunnel, waiting for health checks on both."""
+    """Start the loopback server and a Cloudflare Quick Tunnel, waiting for health checks on both.
+
+    Raises:
+        ValueError: If ``HOST`` is not ``"127.0.0.1"``.
+        TimeoutError: If no Quick Tunnel URL appears in the log before timeout.
+        RuntimeError: If either subprocess exits unexpectedly.
+    """
     load_dotenv(Path.cwd() / ".env")
     seconds = float(os.environ["LAUNCH_TIMEOUT_SECONDS"])
     host = os.environ["HOST"]

@@ -17,7 +17,21 @@ from pipeline import Pipeline, rgb
 
 
 def create_app(core: Pipeline, token: str, origin: str, limit: int):
-    """Build the FastAPI app with bearer auth, upload limits, CORS, and a serial worker pool."""
+    """Build the FastAPI app with bearer auth, upload limits, CORS, and a serial worker pool.
+
+    Args:
+        core: Pipeline instance managing job state, artifacts, and model stages.
+        token: Required Bearer session token validated with constant-time comparison.
+        origin: Allowed CORS origin for the client application.
+        limit: Maximum accepted HTTP ``Content-Length`` in bytes for POST/PUT requests.
+
+    Returns:
+        Configured ``FastAPI`` application exposing scene, geometry, segmentation,
+        object reconstruction, physics estimation, health, and artifact routes.
+
+    Raises:
+        ValueError: If ``token`` or ``origin`` is empty or ``limit`` is not positive.
+    """
     if not token or not origin or limit <= 0:
         raise ValueError("Set session token, client origin and upload limit")
     pool = ThreadPoolExecutor(max_workers=1)
