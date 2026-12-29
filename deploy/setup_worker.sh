@@ -60,4 +60,12 @@ python -c 'import torch; from nvdiffrast.torch import RasterizeCudaContext; Rast
 pip_install --no-deps 'git+https://github.com/EasternJournalist/utils3d.git@3913c65d81e05e47b9f367250cf8c0f7462a0900' \
   "$(grep '^MoGe @ ' requirements.txt)" -e .
 python patching/hydra || echo "Warning: upstream patching/hydra failed (stale URL); continuing with stock hydra 1.3.2" >&2
+# Upstream inference_pipeline.py forces flash_attn on A100/H100/H200 GPUs.
+if ! python -c 'import importlib.util as u, sys; sys.exit(u.find_spec("flash_attn") is None)'; then
+  if python -c 'import torch, sys; name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""; sys.exit(0 if any(g in name for g in ("A100", "H100", "H200")) else 1)'; then
+    pip_install --no-deps --no-build-isolation \
+      https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post2/flash_attn-2.8.3.post2%2Bcu12torch2.5cxx11abiFALSE-cp311-cp311-linux_x86_64.whl
+    python -c 'import flash_attn'
+  fi
+fi
 LIDRA_SKIP_INIT=true python -c 'import torch; from pytorch3d import _C; from sam3d_objects.pipeline.inference_pipeline_pointmap import InferencePipelinePointMap; from sam3d_objects.utils.visualization import SceneVisualizer'
