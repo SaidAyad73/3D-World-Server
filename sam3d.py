@@ -154,6 +154,7 @@ def _load(config_path: Path, torch, budget_mib=None):
         ValueError: If ``config_path`` does not target ``InferencePipelinePointMap``.
     """
     os.environ.setdefault("SPCONV_ALGO", "native")
+    os.environ.setdefault("LIDRA_SKIP_INIT", "true")
     from hydra.utils import instantiate
     from omegaconf import DictConfig, ListConfig, OmegaConf
     from safetensors.torch import load_file
